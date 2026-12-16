@@ -11,6 +11,14 @@
 --   * Het uitvoeren van deze migratie zet de cron-job AAN (schedule actief),
 --     ook als hij in productie nu uit staat.
 --   * Idempotent: opnieuw draaien vervangt de functie en de job, geen duplicaten.
+--   * Vereist: de tabel public.posts met de kolommen status, scheduled_at en
+--     claimed_at, en de eerdere migraties (o.a. 20260726140000_create_posts.sql,
+--     20260727094311_add_posts_rejection_reason.sql en
+--     20260728120000_add_image_generation_fields_to_posts.sql) moeten al zijn
+--     uitgevoerd, zodat de tabel bestaat voordat deze migratie draait.
+--   * Verlopen claims (ouder dan 10 minuten) worden NIET opnieuw gepubliceerd:
+--     ze worden op 'mislukt' met error_code 'uitkomst_onbekend' gezet, zodat een
+--     mens Instagram controleert voordat de post opnieuw wordt ingepland.
 
 -- claimed_at bestaat in productie al, maar niet in de repo. Deze kolom hoort
 -- bij de claim-logica van publish-post en de cron-filter hieronder.
@@ -40,12 +48,21 @@ begin
     raise exception 'Vault-secret publish_post_anon_key ontbreekt of is leeg';
   end if;
 
+  -- Verlopen claims: de publicatie kan al half gedaan zijn. Niet opnieuw
+  -- publiceren, maar naar handmatige controle. Zelfde regel als in publish-post.
+  update public.posts
+     set status = 'mislukt',
+         error_code = 'uitkomst_onbekend',
+         error_message = 'Publicatie onderbroken; controleer Instagram handmatig voordat je opnieuw plant.'
+   where status = 'gepland'
+     and claimed_at < now() - interval '10 minutes';
+
   for due_post in
     select id
       from public.posts
      where status = 'gepland'
        and scheduled_at <= now()
-       and (claimed_at is null or claimed_at < now() - interval '10 minutes')
+       and claimed_at is null
   loop
     perform net.http_post(
       url := 'https://wlnfouhqxihcinlshamm.supabase.co/functions/v1/publish-post',

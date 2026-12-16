@@ -18,6 +18,8 @@ const GRAPH_API_VERSION = "v25.0"
 const GRAPH_BASE = `https://graph.instagram.com/${GRAPH_API_VERSION}`
 const CONTAINER_POLL_INTERVAL_MS = 2000
 const CONTAINER_POLL_MAX_ATTEMPTS = 15
+// Zelfde tekst als in trigger_publish_due_posts (migratie 20260730120000).
+const STALE_CLAIM_MESSAGE = "Publicatie onderbroken; controleer Instagram handmatig voordat je opnieuw plant."
 
 // Retry-strategie zoals afgesproken in de Fase 4-blueprint. "max" is het totaal
 // aantal pogingen (dus retry_count bereikt "max" -> definitief mislukt).
@@ -205,15 +207,15 @@ Deno.serve(async (req) => {
 
     // Claim: alleen doorgaan als dit de rij daadwerkelijk exclusief mag
     // verwerken. Voorkomt dubbele publicatie bij overlappende cron-runs.
-    // Een claim ouder dan 10 minuten geldt als vastgelopen en mag opnieuw
-    // worden opgepakt (zelfde voorwaarde als de cron-filter in de migratie).
-    const staleBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    // Alleen een nog niet geclaimde post mag worden opgepakt. Een verlopen
+    // claim wordt NIET opnieuw gepubliceerd (de publicatie kan al half gedaan
+    // zijn): die wordt hieronder naar handmatige controle gezet.
     const { data: claimed, error: claimError } = await supabaseAdmin
       .from("posts")
       .update({ claimed_at: new Date().toISOString() })
       .eq("id", post_id)
       .eq("status", "gepland")
-      .or(`claimed_at.is.null,claimed_at.lt."${staleBefore}"`)
+      .is("claimed_at", null)
       .select("id, user_id, channel_id, caption, hashtags, image_url, retry_count")
       .maybeSingle<ClaimedPost>()
 
@@ -221,6 +223,34 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Kon post niet claimen." }, 500)
     }
     if (!claimed) {
+      // Verlopen claim (ouder dan 10 minuten): vastgelopen publicatie. Zelfde regel
+      // als trigger_publish_due_posts in de migratie. Alleen een nog verlopen claim wordt aangepast.
+      const staleBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+      const { data: staleMarked, error: staleError } = await supabaseAdmin
+        .from("posts")
+        .update({
+          status: "mislukt",
+          error_code: "uitkomst_onbekend",
+          error_message: STALE_CLAIM_MESSAGE,
+        })
+        .eq("id", post_id)
+        .eq("status", "gepland")
+        .lt("claimed_at", staleBefore)
+        .select("id")
+        .maybeSingle()
+
+      if (staleError) {
+        return jsonResponse({ error: "Kon verlopen claim niet markeren." }, 500)
+      }
+      if (staleMarked) {
+        await sentryCapture({
+          message: "publish-post: verlopen claim, handmatige controle nodig (uitkomst_onbekend)",
+          level: "error",
+          tags: { post_id, error_code: "uitkomst_onbekend" },
+        })
+        return jsonResponse({ message: "Verlopen claim gemarkeerd als mislukt; handmatige controle nodig." }, 200)
+      }
+
       return jsonResponse(
         { message: "Post niet beschikbaar om te claimen — al verwerkt, al geclaimd, of niet (meer) gepland." },
         200,

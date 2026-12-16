@@ -36,14 +36,21 @@ interface GraphErrorSummary {
   message: string | null
 }
 
-// Haalt tokens en URL's uit tekst voordat die ergens naartoe gaat.
+// REDACT-START
+// Haalt tokens en URL's uit tekst voordat die ergens naartoe gaat (Sentry en JSON-respons).
+// Vangt: access_token=X, "access_token":"X", access_token%3DX en URL's met query-strings.
 function redact(text: string, accessToken?: string | null): string {
   let out = text
   if (accessToken) out = out.split(accessToken).join("[redacted]")
   return out
-    .replace(/access_token=[^&\s"']+/gi, "access_token=[redacted]")
-    .replace(/https?:\/\/\S+/gi, "[url]")
+    // URL's eerst: query-strings van een URL worden in één keer weggehaald.
+    .replace(/https?:\/\/[^\s"'<>]*/gi, "[url]")
+    // URL-encoded: access_token%3DX
+    .replace(/access_token(%3D|%3d)[^&\s"']*/gi, "access_token$1[redacted]")
+    // Platte en JSON-vormen: access_token=X, access_token: X, "access_token":"X"
+    .replace(/(["']?access_token["']?\s*[:=]\s*["']?)[^&\s"',}]+/gi, "$1[redacted]")
 }
+// REDACT-END
 
 function summarizeGraphError(body: unknown, accessToken: string): GraphErrorSummary {
   const err = (body as { error?: { code?: unknown; type?: unknown; message?: unknown } } | null)?.error
@@ -236,6 +243,8 @@ Deno.serve(async (req) => {
       200,
     )
   } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: redact(String(err)) }, 500)
+    // Alleen na redactie loggen; de respons bevat geen details.
+    console.error("[sync-post-insights] Onverwachte fout:", redact(String(err)))
+    return jsonResponse({ error: "Onverwachte fout" }, 500)
   }
 })

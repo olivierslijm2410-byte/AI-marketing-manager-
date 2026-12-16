@@ -133,6 +133,8 @@ Deno.serve(async (req) => {
     const channelCache = new Map<string, string | null>()
     let syncedCount = 0
     let failedCount = 0
+    // Volledige Graph-foutresponses per mislukte post, voor Sentry en de JSON-respons.
+    const graphFailures: Array<{ post_id: string; platform_post_id: string; http_status: number; graph_error: unknown }> = []
 
     for (const post of duePosts as DuePost[]) {
       let accessToken = channelCache.get(post.channel_id)
@@ -161,6 +163,12 @@ Deno.serve(async (req) => {
 
       if (!insightsRes.ok || !insightsData.data) {
         failedCount += 1
+        graphFailures.push({
+          post_id: post.id,
+          platform_post_id: post.platform_post_id,
+          http_status: insightsRes.status,
+          graph_error: insightsData,
+        })
         continue // best-effort: één mislukte post mag de rest van de run niet blokkeren
       }
 
@@ -184,7 +192,7 @@ Deno.serve(async (req) => {
       await sentryCapture({
         message: `sync-post-insights: ${failedCount} van ${duePosts.length} posts mislukt`,
         level: "warning",
-        extra: { synced: syncedCount, failed: failedCount, total: duePosts.length },
+        extra: { synced: syncedCount, failed: failedCount, total: duePosts.length, failures: graphFailures },
       })
     } else {
       await sentryCapture({
@@ -194,7 +202,7 @@ Deno.serve(async (req) => {
       })
     }
 
-    return jsonResponse({ synced: syncedCount, failed: failedCount, total: duePosts.length }, 200)
+    return jsonResponse({ synced: syncedCount, failed: failedCount, total: duePosts.length, failures: graphFailures }, 200)
   } catch (err) {
     return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
   }

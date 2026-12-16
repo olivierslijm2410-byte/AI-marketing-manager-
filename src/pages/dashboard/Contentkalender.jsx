@@ -9,6 +9,7 @@ const REJECT_ERROR_MESSAGE = 'Afwijzen mislukt, probeer opnieuw.'
 const IMAGE_GENERATE_ERROR_MESSAGE = 'Genereren van afbeelding mislukt, probeer opnieuw.'
 const SCHEDULE_SUGGEST_ERROR_MESSAGE = 'Kon geen planningsvoorstel ophalen, probeer opnieuw.'
 const SCHEDULE_CONFIRM_ERROR_MESSAGE = 'Bevestigen mislukt, probeer opnieuw.'
+const SCHEDULE_PAST_WARNING_MESSAGE = 'Dit tijdstip ligt in het verleden. Kies een datum en tijd in de toekomst.'
 
 const cardStyle = {
   textAlign: 'left',
@@ -100,6 +101,7 @@ export default function Contentkalender() {
   // 'idle' | 'suggesting' | 'ready' | 'confirming' | 'error'
   const [scheduleStatus, setScheduleStatus] = useState('idle')
   const [scheduleError, setScheduleError] = useState('')
+  const [scheduleWarning, setScheduleWarning] = useState('')
   const [scheduleInput, setScheduleInput] = useState('')
 
   useEffect(() => {
@@ -219,11 +221,21 @@ export default function Contentkalender() {
 
     setScheduleStatus('confirming')
     setScheduleError('')
+    setScheduleWarning('')
 
     try {
       // scheduleInput komt uit <input type="datetime-local">: lokale tijd zonder tijdzone-info.
       // new Date(...) interpreteert dit correct als lokale tijd van de browser.
-      const scheduledAtIso = new Date(scheduleInput).toISOString()
+      const scheduledAt = new Date(scheduleInput)
+
+      // Niet opslaan met een tijdstip in het verleden: de cron zou zo'n post direct oppakken.
+      if (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now()) {
+        setScheduleWarning(SCHEDULE_PAST_WARNING_MESSAGE)
+        setScheduleStatus('ready')
+        return
+      }
+
+      const scheduledAtIso = scheduledAt.toISOString()
 
       const { data: updated, error } = await supabase
         .from('posts')
@@ -587,6 +599,8 @@ export default function Contentkalender() {
         <h3>Planning</h3>
 
         {scheduleStatus === 'suggesting' && <p>Voorstel voor tijdstip wordt opgehaald...</p>}
+
+        {scheduleWarning && <p role="alert">{scheduleWarning}</p>}
 
         {scheduleStatus === 'error' && (
           <div>

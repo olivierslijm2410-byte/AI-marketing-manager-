@@ -165,15 +165,18 @@ async function sentryCapture(params: {
 
     const envelopeHeader = JSON.stringify({ event_id: eventId, sent_at: new Date().toISOString(), dsn })
     const itemHeader = JSON.stringify({ type: "event" })
+    // Alles naar Sentry gaat door de redactie-helper (geen tokens, geen Graph-respons).
+    const safeValues = (obj: Record<string, unknown> | undefined) =>
+      obj && Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "string" ? redact(v) : v]))
     const eventPayload = JSON.stringify({
       event_id: eventId,
       timestamp: new Date().toISOString(),
       level: params.level,
-      message: params.message,
+      message: redact(params.message),
       logger: "publish-post",
       platform: "other",
-      tags: params.tags,
-      extra: params.extra,
+      tags: safeValues(params.tags),
+      extra: safeValues(params.extra),
     })
 
     await fetch(`https://${ingestHost}/api/${projectId}/envelope/?sentry_key=${publicKey}&sentry_version=7`, {
@@ -339,8 +342,8 @@ Deno.serve(async (req) => {
 
     if (!createRes.ok || !createData.id) {
       const errorCode = classifyMetaError(createData?.error)
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, createData?.error?.message ?? "Container aanmaken mislukt.")
-      return jsonResponse({ error: errorCode, final: result.final, details: createData }, 200)
+      await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, createData?.error?.message ?? "Container aanmaken mislukt.")
+      return jsonResponse({ error: "Container aanmaken mislukt", error_code: errorCode }, 200)
     }
 
     const creationId = createData.id as string

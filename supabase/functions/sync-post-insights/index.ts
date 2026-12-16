@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { redact } from "../_shared/redact.mjs"
 
 // Fase 4, stap 8. Verwerkt in één run alle geplaatste posts die aan sync toe
 // zijn (geen per-post aanroep vanuit cron nodig, in tegenstelling tot
@@ -26,6 +27,20 @@ interface DuePost {
 
 interface ChannelRow {
   access_token: string | null
+}
+
+// Veilige samenvatting van een Graph-foutrespons: alleen error.code en error.type.
+// Vrije tekst (message, error_user_msg, ...) wordt nooit gelogd of teruggestuurd.
+interface GraphErrorSummary {
+  code: string | null
+  type: string | null
+}
+
+function summarizeGraphError(body: unknown, accessToken: string): GraphErrorSummary {
+  const err = (body as { error?: { code?: unknown; type?: unknown } } | null)?.error
+  const clean = (v: unknown): string | null =>
+    typeof v === "string" || typeof v === "number" ? redact(String(v), accessToken) : null
+  return { code: clean(err?.code), type: clean(err?.type) }
 }
 
 interface InsightMetricValue {
@@ -63,6 +78,7 @@ async function sentryCapture(params: {
   message: string
   level: "info" | "warning" | "error"
   extra?: Record<string, unknown>
+  accessToken?: string | null
 }): Promise<void> {
   const dsn = Deno.env.get("SENTRY_DSN")
   if (!dsn) return
@@ -80,10 +96,17 @@ async function sentryCapture(params: {
       event_id: eventId,
       timestamp: new Date().toISOString(),
       level: params.level,
-      message: params.message,
+      message: redact(params.message, params.accessToken),
       logger: "sync-post-insights",
       platform: "other",
-      extra: params.extra,
+      extra: params.extra
+        ? Object.fromEntries(
+            Object.entries(params.extra).map(([k, v]) => [
+              k,
+              typeof v === "string" ? redact(v, params.accessToken) : v,
+            ]),
+          )
+        : undefined,
     })
 
     await fetch(`https://${ingestHost}/api/${projectId}/envelope/?sentry_key=${publicKey}&sentry_version=7`, {
@@ -100,6 +123,10 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }
+
+  // Access token van het kanaal dat de loop nu verwerkt. Gaat als tweede argument
+  // mee naar redact, ook in de catch en bij elke Sentry-melding.
+  let currentAccessToken: string | null = null
 
   try {
     const authHeader = req.headers.get("Authorization")
@@ -133,6 +160,8 @@ Deno.serve(async (req) => {
     const channelCache = new Map<string, string | null>()
     let syncedCount = 0
     let failedCount = 0
+    // Foutsamenvatting per mislukte Graph-aanroep (zonder volledige respons of tokens).
+    const graphFailures: Array<{ post_id: string; platform_post_id: string; http_status: number; error: GraphErrorSummary }> = []
 
     for (const post of duePosts as DuePost[]) {
       let accessToken = channelCache.get(post.channel_id)
@@ -145,6 +174,8 @@ Deno.serve(async (req) => {
         accessToken = channel?.access_token ?? null
         channelCache.set(post.channel_id, accessToken)
       }
+
+      currentAccessToken = accessToken
 
       if (!accessToken) {
         failedCount += 1
@@ -161,6 +192,12 @@ Deno.serve(async (req) => {
 
       if (!insightsRes.ok || !insightsData.data) {
         failedCount += 1
+        graphFailures.push({
+          post_id: post.id,
+          platform_post_id: post.platform_post_id,
+          http_status: insightsRes.status,
+          error: summarizeGraphError(insightsData, accessToken),
+        })
         continue // best-effort: één mislukte post mag de rest van de run niet blokkeren
       }
 
@@ -184,18 +221,30 @@ Deno.serve(async (req) => {
       await sentryCapture({
         message: `sync-post-insights: ${failedCount} van ${duePosts.length} posts mislukt`,
         level: "warning",
-        extra: { synced: syncedCount, failed: failedCount, total: duePosts.length },
+        extra: { synced: syncedCount, failed: failedCount, total: duePosts.length, failures: graphFailures },
+        accessToken: currentAccessToken,
       })
     } else {
       await sentryCapture({
         message: `sync-post-insights: run voltooid, ${syncedCount} posts gesynchroniseerd`,
         level: "info",
         extra: { synced: syncedCount, total: duePosts.length },
+        accessToken: currentAccessToken,
       })
     }
 
-    return jsonResponse({ synced: syncedCount, failed: failedCount, total: duePosts.length }, 200)
+    return jsonResponse(
+      {
+        synced: syncedCount,
+        failed: failedCount,
+        total: duePosts.length,
+        failures: graphFailures.map((f) => ({ post_id: f.post_id, error_code: f.error.code })),
+      },
+      200,
+    )
   } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
+    // Alleen na redactie loggen; de respons bevat geen details.
+    console.error("[sync-post-insights] Onverwachte fout:", redact(String(err), currentAccessToken))
+    return jsonResponse({ error: "Onverwachte fout" }, 500)
   }
 })

@@ -28,6 +28,30 @@ interface ChannelRow {
   access_token: string | null
 }
 
+// Veilige samenvatting van een Graph-foutrespons: alleen code, type en message.
+// De volledige respons wordt nooit gelogd of teruggestuurd.
+interface GraphErrorSummary {
+  code: string | null
+  type: string | null
+  message: string | null
+}
+
+// Haalt tokens en URL's uit tekst voordat die ergens naartoe gaat.
+function redact(text: string, accessToken?: string | null): string {
+  let out = text
+  if (accessToken) out = out.split(accessToken).join("[redacted]")
+  return out
+    .replace(/access_token=[^&\s"']+/gi, "access_token=[redacted]")
+    .replace(/https?:\/\/\S+/gi, "[url]")
+}
+
+function summarizeGraphError(body: unknown, accessToken: string): GraphErrorSummary {
+  const err = (body as { error?: { code?: unknown; type?: unknown; message?: unknown } } | null)?.error
+  const clean = (v: unknown): string | null =>
+    typeof v === "string" || typeof v === "number" ? redact(String(v), accessToken) : null
+  return { code: clean(err?.code), type: clean(err?.type), message: clean(err?.message) }
+}
+
 interface InsightMetricValue {
   name: string
   values: { value: number }[]
@@ -133,8 +157,8 @@ Deno.serve(async (req) => {
     const channelCache = new Map<string, string | null>()
     let syncedCount = 0
     let failedCount = 0
-    // Volledige Graph-foutresponses per mislukte post, voor Sentry en de JSON-respons.
-    const graphFailures: Array<{ post_id: string; platform_post_id: string; http_status: number; graph_error: unknown }> = []
+    // Foutsamenvatting per mislukte Graph-aanroep (zonder volledige respons of tokens).
+    const graphFailures: Array<{ post_id: string; platform_post_id: string; http_status: number; error: GraphErrorSummary }> = []
 
     for (const post of duePosts as DuePost[]) {
       let accessToken = channelCache.get(post.channel_id)
@@ -167,7 +191,7 @@ Deno.serve(async (req) => {
           post_id: post.id,
           platform_post_id: post.platform_post_id,
           http_status: insightsRes.status,
-          graph_error: insightsData,
+          error: summarizeGraphError(insightsData, accessToken),
         })
         continue // best-effort: één mislukte post mag de rest van de run niet blokkeren
       }
@@ -202,8 +226,16 @@ Deno.serve(async (req) => {
       })
     }
 
-    return jsonResponse({ synced: syncedCount, failed: failedCount, total: duePosts.length, failures: graphFailures }, 200)
+    return jsonResponse(
+      {
+        synced: syncedCount,
+        failed: failedCount,
+        total: duePosts.length,
+        failures: graphFailures.map((f) => ({ post_id: f.post_id, error_code: f.error.code })),
+      },
+      200,
+    )
   } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
+    return jsonResponse({ error: "Onverwachte fout", details: redact(String(err)) }, 500)
   }
 })

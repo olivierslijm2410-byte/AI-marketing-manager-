@@ -10,6 +10,7 @@ const IMAGE_GENERATE_ERROR_MESSAGE = 'Genereren van afbeelding mislukt, probeer 
 const SCHEDULE_SUGGEST_ERROR_MESSAGE = 'Kon geen planningsvoorstel ophalen, probeer opnieuw.'
 const SCHEDULE_CONFIRM_ERROR_MESSAGE = 'Bevestigen mislukt, probeer opnieuw.'
 const SCHEDULE_PAST_WARNING_MESSAGE = 'Dit tijdstip ligt in het verleden. Kies een datum en tijd in de toekomst.'
+const SCHEDULE_INVALID_WARNING_MESSAGE = 'Ongeldige datum of tijd. Kies een geldig tijdstip.'
 
 const cardStyle = {
   textAlign: 'left',
@@ -164,6 +165,7 @@ export default function Contentkalender() {
     setScheduleError('')
     setScheduleInput('')
     setExpandedPostId(postId)
+    setScheduleWarning('')
 
     const post = posts.find((p) => p.id === postId)
     if (post && (post.status === 'goedgekeurd' || post.status === 'gepland')) {
@@ -228,8 +230,14 @@ export default function Contentkalender() {
       // new Date(...) interpreteert dit correct als lokale tijd van de browser.
       const scheduledAt = new Date(scheduleInput)
 
+      if (Number.isNaN(scheduledAt.getTime())) {
+        setScheduleWarning(SCHEDULE_INVALID_WARNING_MESSAGE)
+        setScheduleStatus('ready')
+        return
+      }
+
       // Niet opslaan met een tijdstip in het verleden: de cron zou zo'n post direct oppakken.
-      if (Number.isNaN(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now()) {
+      if (scheduledAt.getTime() <= Date.now()) {
         setScheduleWarning(SCHEDULE_PAST_WARNING_MESSAGE)
         setScheduleStatus('ready')
         return
@@ -621,7 +629,10 @@ export default function Contentkalender() {
             <input
               type="datetime-local"
               value={scheduleInput}
-              onChange={(event) => setScheduleInput(event.target.value)}
+              onChange={(event) => {
+                setScheduleInput(event.target.value)
+                setScheduleWarning('')
+              }}
               disabled={scheduleStatus === 'confirming'}
             />
             <div style={{ marginTop: '8px' }}>

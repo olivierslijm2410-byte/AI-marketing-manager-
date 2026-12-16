@@ -205,12 +205,15 @@ Deno.serve(async (req) => {
 
     // Claim: alleen doorgaan als dit de rij daadwerkelijk exclusief mag
     // verwerken. Voorkomt dubbele publicatie bij overlappende cron-runs.
+    // Een claim ouder dan 10 minuten geldt als vastgelopen en mag opnieuw
+    // worden opgepakt (zelfde voorwaarde als de cron-filter in de migratie).
+    const staleBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString()
     const { data: claimed, error: claimError } = await supabaseAdmin
       .from("posts")
       .update({ claimed_at: new Date().toISOString() })
       .eq("id", post_id)
       .eq("status", "gepland")
-      .is("claimed_at", null)
+      .or(`claimed_at.is.null,claimed_at.lt."${staleBefore}"`)
       .select("id, user_id, channel_id, caption, hashtags, image_url, retry_count")
       .maybeSingle<ClaimedPost>()
 

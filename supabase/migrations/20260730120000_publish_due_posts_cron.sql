@@ -12,6 +12,10 @@
 --     ook als hij in productie nu uit staat.
 --   * Idempotent: opnieuw draaien vervangt de functie en de job, geen duplicaten.
 
+-- claimed_at bestaat in productie al, maar niet in de repo. Deze kolom hoort
+-- bij de claim-logica van publish-post en de cron-filter hieronder.
+alter table public.posts add column if not exists claimed_at timestamptz;
+
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
 create extension if not exists supabase_vault;

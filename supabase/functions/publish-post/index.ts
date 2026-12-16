@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { redact } from "../_shared/redact.mjs"
 
 // De Social Media Agent (Fase 4, stap 4). Wordt aangeroepen per post_id — door
 // de cron-job (stap 6) die bepaalt welke posts aan de beurt zijn, of handmatig
@@ -185,10 +186,36 @@ async function sentryCapture(params: {
   }
 }
 
+// Punt van geen-terugkeer. Zodra het publicatieverzoek naar Instagram is verstuurd,
+// weten we niet zeker of de post is geplaatst. Dan: geen retry en de claim blijft staan.
+async function markOutcomeUnknown(supabaseAdmin: SupabaseClient, postId: string, step: string): Promise<void> {
+  await supabaseAdmin
+    .from("posts")
+    .update({
+      status: "mislukt",
+      error_code: "uitkomst_onbekend",
+      error_message: "Publicatie-uitkomst onbekend; controleer Instagram handmatig voordat je opnieuw plant.",
+      last_attempted_at: new Date().toISOString(),
+    })
+    .eq("id", postId)
+    .eq("status", "gepland")
+
+  await sentryCapture({
+    message: `publish-post: uitkomst onbekend bij stap "${step}" (post ${postId}), geen retry`,
+    level: "error",
+    tags: { post_id: postId, error_code: "uitkomst_onbekend" },
+    extra: { step },
+  })
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }
+
+  // Staat op true zodra het publicatieverzoek is verstuurd (punt van geen-terugkeer).
+  let sentPublish = false
+  let unknownOutcomeGuard: { postId: string; client: SupabaseClient } | null = null
 
   try {
     const authHeader = req.headers.get("Authorization")
@@ -334,7 +361,10 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "temporary_error", final: result.final }, 200)
     }
 
-    // Publiceren
+    // Publiceren. Vanaf hier geldt het punt van geen-terugkeer: het verzoek gaat weg,
+    // dus een fout daarna mag NOOIT tot een retry of vrijgave van de claim leiden.
+    sentPublish = true
+    unknownOutcomeGuard = { postId: post_id, client: supabaseAdmin }
     const publishRes = await fetch(
       `${GRAPH_BASE}/${igUserId}/media_publish?${new URLSearchParams({ creation_id: creationId, access_token: accessToken })}`,
       { method: "POST" },
@@ -342,9 +372,9 @@ Deno.serve(async (req) => {
     const publishData = await safeJsonFromResponse(publishRes)
 
     if (!publishRes.ok || !publishData.id) {
-      const errorCode = classifyMetaError(publishData?.error)
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, publishData?.error?.message ?? "Publiceren mislukt.")
-      return jsonResponse({ error: errorCode, final: result.final, details: publishData }, 200)
+      // Geen retry: we weten niet zeker of Instagram de post toch heeft geplaatst.
+      await markOutcomeUnknown(supabaseAdmin, post_id, "media_publish (geen geldige respons)")
+      return jsonResponse({ error: "uitkomst_onbekend", final: true }, 200)
     }
 
     // Succes bij Meta — vanaf hier is de post ECHT gepubliceerd op Instagram.
@@ -415,6 +445,15 @@ Deno.serve(async (req) => {
 
     return jsonResponse({ success: true, instagram_media_id: publishData.id }, 200)
   } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
+    const safeErr = redact(String(err))
+    console.error("[publish-post] Onverwachte fout:", safeErr)
+
+    // Na verzending: uitkomst onbekend, dus geen retry en geen vrijgave van de claim.
+    if (sentPublish && unknownOutcomeGuard) {
+      await markOutcomeUnknown(unknownOutcomeGuard.client, unknownOutcomeGuard.postId, "onverwachte fout na verzenden")
+      return jsonResponse({ error: "uitkomst_onbekend", final: true }, 200)
+    }
+
+    return jsonResponse({ error: "Onverwachte fout" }, 500)
   }
 })

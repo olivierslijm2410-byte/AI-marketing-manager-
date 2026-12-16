@@ -20,6 +20,12 @@
 --     ze worden op 'mislukt' met error_code 'uitkomst_onbekend' gezet, zodat een
 --     mens Instagram controleert voordat de post opnieuw wordt ingepland.
 
+-- Publicatie-foutvelden en pogingen. Bestaan in productie al, maar stonden niet in de repo.
+alter table public.posts add column if not exists error_code text;
+alter table public.posts add column if not exists error_message text;
+alter table public.posts add column if not exists retry_count integer default 0;
+alter table public.posts add column if not exists last_attempted_at timestamptz;
+
 -- claimed_at bestaat in productie al, maar niet in de repo. Deze kolom hoort
 -- bij de claim-logica van publish-post en de cron-filter hieronder.
 alter table public.posts add column if not exists claimed_at timestamptz;

@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { redact } from "../_shared/redact.mjs"
 
 // Fase 4, stap 8. Verwerkt in één run alle geplaatste posts die aan sync toe
 // zijn (geen per-post aanroep vanuit cron nodig, in tegenstelling tot
@@ -28,35 +29,18 @@ interface ChannelRow {
   access_token: string | null
 }
 
-// Veilige samenvatting van een Graph-foutrespons: alleen code, type en message.
-// De volledige respons wordt nooit gelogd of teruggestuurd.
+// Veilige samenvatting van een Graph-foutrespons: alleen error.code en error.type.
+// Vrije tekst (message, error_user_msg, ...) wordt nooit gelogd of teruggestuurd.
 interface GraphErrorSummary {
   code: string | null
   type: string | null
-  message: string | null
 }
-
-// REDACT-START
-// Haalt tokens en URL's uit tekst voordat die ergens naartoe gaat (Sentry en JSON-respons).
-// Vangt: access_token=X, "access_token":"X", access_token%3DX en URL's met query-strings.
-function redact(text: string, accessToken?: string | null): string {
-  let out = text
-  if (accessToken) out = out.split(accessToken).join("[redacted]")
-  return out
-    // URL's eerst: query-strings van een URL worden in één keer weggehaald.
-    .replace(/https?:\/\/[^\s"'<>]*/gi, "[url]")
-    // URL-encoded: access_token%3DX
-    .replace(/access_token(%3D|%3d)[^&\s"']*/gi, "access_token$1[redacted]")
-    // Platte en JSON-vormen: access_token=X, access_token: X, "access_token":"X"
-    .replace(/(["']?access_token["']?\s*[:=]\s*["']?)[^&\s"',}]+/gi, "$1[redacted]")
-}
-// REDACT-END
 
 function summarizeGraphError(body: unknown, accessToken: string): GraphErrorSummary {
-  const err = (body as { error?: { code?: unknown; type?: unknown; message?: unknown } } | null)?.error
+  const err = (body as { error?: { code?: unknown; type?: unknown } } | null)?.error
   const clean = (v: unknown): string | null =>
     typeof v === "string" || typeof v === "number" ? redact(String(v), accessToken) : null
-  return { code: clean(err?.code), type: clean(err?.type), message: clean(err?.message) }
+  return { code: clean(err?.code), type: clean(err?.type) }
 }
 
 interface InsightMetricValue {

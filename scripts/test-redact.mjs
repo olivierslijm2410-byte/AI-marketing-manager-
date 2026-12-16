@@ -49,6 +49,20 @@ for (const [label, input, token] of round4) {
   console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     in:  ${input}\n     uit: ${out}`)
 }
 
+// Ronde 5: fail-closed. Een ongeldige %-reeks (%FF, %ZZ) redigeert de HELE tekst.
+const round5 = [
+  ["a) geldige %-reeks gevolgd door ongeldig %FF, met token FAKE_SECRET", "%46%41%4B%45%5F%53%45%43%52%45%54%FF", FAKE],
+  ["b) before %ZZ after %61ccess_token=FAKE_SECRET", "before %ZZ after %61ccess_token=FAKE_SECRET", FAKE],
+  ["c) %ZZ gevolgd door geldige %-reeks van FAKE_SECRET, met token FAKE_SECRET", "%ZZ %46%41%4B%45%5F%53%45%43%52%45%54", FAKE],
+]
+
+for (const [label, input, token] of round5) {
+  const out = redact(input, token)
+  const ok = out === "[redacted]" && !out.includes(FAKE)
+  if (!ok) failed += 1
+  console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     in:  ${input}\n     uit: ${out}`)
+}
+
 for (const [label, input] of passThrough) {
   const out = redact(input)
   const ok = out === input

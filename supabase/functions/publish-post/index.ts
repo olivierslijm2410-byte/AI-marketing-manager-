@@ -59,10 +59,8 @@ interface ChannelRow {
 }
 
 interface MetaError {
-  message?: string
   type?: string
   code?: number
-  error_subcode?: number
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -225,6 +223,8 @@ Deno.serve(async (req) => {
   // Staat op true zodra het publicatieverzoek is verstuurd (punt van geen-terugkeer).
   let sentPublish = false
   let unknownOutcomeGuard: { postId: string; client: SupabaseClient } | null = null
+  // Access token van het kanaal, zodra het is opgehaald. Gaat mee naar redact in de catch.
+  let currentAccessToken: string | null = null
 
   try {
     const authHeader = req.headers.get("Authorization")
@@ -336,6 +336,7 @@ Deno.serve(async (req) => {
     }
 
     const accessToken = channel.access_token
+    currentAccessToken = accessToken
     const igUserId = channel.instagram_account_id
     const caption = claimed.hashtags ? `${claimed.caption}\n\n${claimed.hashtags}` : claimed.caption
 
@@ -366,7 +367,9 @@ Deno.serve(async (req) => {
     }
 
     if (statusCode !== "FINISHED") {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "temporary_error", `Container-status: ${statusCode} na ${attempts} pogingen.`)
+      // Alleen een kort numeriek statuscode-getal mag in de database of Sentry komen.
+      const safeStatus = /^\d{1,4}$/.test(String(statusCode)) ? String(statusCode) : "onbekend"
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "temporary_error", `Container-status: ${safeStatus} na ${attempts} pogingen.`)
       return jsonResponse({ error: "temporary_error", final: result.final }, 200)
     }
 
@@ -455,7 +458,10 @@ Deno.serve(async (req) => {
 
     return jsonResponse({ success: true, instagram_media_id: publishData.id }, 200)
   } catch (err) {
-    const safeErr = redact(String(err))
+    // Met token als die al bekend is; anders een vaste tekst (geen redact zonder token-argument).
+    const safeErr = currentAccessToken
+      ? redact(String(err), currentAccessToken)
+      : "Onverwachte fout vóór kanaalkoppeling; details niet gelogd."
     console.error("[publish-post] Onverwachte fout:", safeErr)
 
     // Na verzending: uitkomst onbekend, dus geen retry en geen vrijgave van de claim.

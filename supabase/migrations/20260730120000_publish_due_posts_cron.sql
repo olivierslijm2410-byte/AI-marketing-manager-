@@ -92,6 +92,8 @@ begin
 end
 $$;
 
+-- LET OP: cron.schedule activeert de job, ook als hij in productie uit stond.
+-- Opnieuw uitvoeren van deze migratie activeert hem dus opnieuw.
 select cron.schedule(
   'publish-due-posts',
   '*/5 * * * *',

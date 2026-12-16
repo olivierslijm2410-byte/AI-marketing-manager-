@@ -12,6 +12,11 @@ const SCHEDULE_CONFIRM_ERROR_MESSAGE = 'Bevestigen mislukt, probeer opnieuw.'
 const SCHEDULE_PAST_WARNING_MESSAGE = 'Dit tijdstip ligt in het verleden. Kies een datum en tijd in de toekomst.'
 const SCHEDULE_INVALID_WARNING_MESSAGE = 'Ongeldige datum of tijd. Kies een geldig tijdstip.'
 
+// Buiten de component, zodat de React-linter de klok niet als render-side-effect ziet.
+function isInPast(date) {
+  return date.getTime() <= Date.now()
+}
+
 const cardStyle = {
   textAlign: 'left',
   border: '1px solid var(--border)',
@@ -103,6 +108,9 @@ export default function Contentkalender() {
   const [scheduleStatus, setScheduleStatus] = useState('idle')
   const [scheduleError, setScheduleError] = useState('')
   const [scheduleWarning, setScheduleWarning] = useState('')
+  // Welke stap faalde: 'suggest' (voorstel ophalen) of 'save' (tijdstip opslaan).
+  // Bepaalt wat "Opnieuw proberen" doet.
+  const [scheduleFailedStep, setScheduleFailedStep] = useState(null)
   const [scheduleInput, setScheduleInput] = useState('')
 
   useEffect(() => {
@@ -166,6 +174,7 @@ export default function Contentkalender() {
     setScheduleInput('')
     setExpandedPostId(postId)
     setScheduleWarning('')
+    setScheduleFailedStep(null)
 
     const post = posts.find((p) => p.id === postId)
     if (post && (post.status === 'goedgekeurd' || post.status === 'gepland')) {
@@ -182,6 +191,7 @@ export default function Contentkalender() {
   async function fetchScheduleSuggestion(postId) {
     setScheduleStatus('suggesting')
     setScheduleError('')
+    setScheduleFailedStep(null)
 
     try {
       const {
@@ -215,6 +225,7 @@ export default function Contentkalender() {
     } catch {
       setScheduleStatus('error')
       setScheduleError(SCHEDULE_SUGGEST_ERROR_MESSAGE)
+      setScheduleFailedStep('suggest')
     }
   }
 
@@ -224,6 +235,7 @@ export default function Contentkalender() {
     setScheduleStatus('confirming')
     setScheduleError('')
     setScheduleWarning('')
+    setScheduleFailedStep(null)
 
     try {
       // scheduleInput komt uit <input type="datetime-local">: lokale tijd zonder tijdzone-info.
@@ -237,7 +249,7 @@ export default function Contentkalender() {
       }
 
       // Niet opslaan met een tijdstip in het verleden: de cron zou zo'n post direct oppakken.
-      if (scheduledAt.getTime() <= Date.now()) {
+      if (isInPast(scheduledAt)) {
         setScheduleWarning(SCHEDULE_PAST_WARNING_MESSAGE)
         setScheduleStatus('ready')
         return
@@ -255,6 +267,7 @@ export default function Contentkalender() {
       if (error || !updated) {
         setScheduleStatus('error')
         setScheduleError(SCHEDULE_CONFIRM_ERROR_MESSAGE)
+        setScheduleFailedStep('save')
         return
       }
 
@@ -264,6 +277,7 @@ export default function Contentkalender() {
     } catch {
       setScheduleStatus('error')
       setScheduleError(SCHEDULE_CONFIRM_ERROR_MESSAGE)
+      setScheduleFailedStep('save')
     }
   }
 
@@ -613,7 +627,14 @@ export default function Contentkalender() {
         {scheduleStatus === 'error' && (
           <div>
             <p>{scheduleError}</p>
-            <button type="button" onClick={() => fetchScheduleSuggestion(post.id)}>
+            <button
+              type="button"
+              onClick={() =>
+                scheduleFailedStep === 'save'
+                  ? handleConfirmSchedule(post.id)
+                  : fetchScheduleSuggestion(post.id)
+              }
+            >
               Opnieuw proberen
             </button>
           </div>

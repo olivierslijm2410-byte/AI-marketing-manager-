@@ -105,6 +105,12 @@ function classifyMetaError(error: MetaError | undefined): keyof typeof RETRY_POL
   return "unknown_error"
 }
 
+// Nooit de vrije Meta-tekst (error.message) opslaan of loggen: alleen de numerieke code.
+function metaCodeText(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code
+  return typeof code === "number" ? `Meta-fout, code ${code}` : "Meta-fout, geen code"
+}
+
 async function failAttempt(
   supabaseAdmin: SupabaseClient,
   postId: string,
@@ -342,7 +348,7 @@ Deno.serve(async (req) => {
 
     if (!createRes.ok || !createData.id) {
       const errorCode = classifyMetaError(createData?.error)
-      await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, createData?.error?.message ?? "Container aanmaken mislukt.")
+      await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, metaCodeText(createData?.error))
       return jsonResponse({ error: "Container aanmaken mislukt", error_code: errorCode }, 200)
     }
 
@@ -422,7 +428,8 @@ Deno.serve(async (req) => {
           platform_post_id: publishData.id,
           error_code: "manual_review_required",
           error_message: `Gepubliceerd op Instagram (media-id ${publishData.id}), maar database-update mislukte na 3 pogingen: ${lastUpdateError}. Handmatig controleren en corrigeren.`,
-          claimed_at: null,
+          // claimed_at blijft staan: na verzending nooit vrijgeven. Als deze update
+          // ook mislukt, markeert de cron de post na 10 minuten als uitkomst_onbekend.
         })
         .eq("id", post_id)
 

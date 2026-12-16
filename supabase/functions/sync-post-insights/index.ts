@@ -78,6 +78,7 @@ async function sentryCapture(params: {
   message: string
   level: "info" | "warning" | "error"
   extra?: Record<string, unknown>
+  accessToken?: string | null
 }): Promise<void> {
   const dsn = Deno.env.get("SENTRY_DSN")
   if (!dsn) return
@@ -95,10 +96,17 @@ async function sentryCapture(params: {
       event_id: eventId,
       timestamp: new Date().toISOString(),
       level: params.level,
-      message: params.message,
+      message: redact(params.message, params.accessToken),
       logger: "sync-post-insights",
       platform: "other",
-      extra: params.extra,
+      extra: params.extra
+        ? Object.fromEntries(
+            Object.entries(params.extra).map(([k, v]) => [
+              k,
+              typeof v === "string" ? redact(v, params.accessToken) : v,
+            ]),
+          )
+        : undefined,
     })
 
     await fetch(`https://${ingestHost}/api/${projectId}/envelope/?sentry_key=${publicKey}&sentry_version=7`, {
@@ -115,6 +123,10 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }
+
+  // Access token van het kanaal dat de loop nu verwerkt. Gaat als tweede argument
+  // mee naar redact, ook in de catch en bij elke Sentry-melding.
+  let currentAccessToken: string | null = null
 
   try {
     const authHeader = req.headers.get("Authorization")
@@ -163,6 +175,8 @@ Deno.serve(async (req) => {
         channelCache.set(post.channel_id, accessToken)
       }
 
+      currentAccessToken = accessToken
+
       if (!accessToken) {
         failedCount += 1
         continue // geen token — overslaan, dit is een publicatieprobleem, geen insights-probleem
@@ -208,12 +222,14 @@ Deno.serve(async (req) => {
         message: `sync-post-insights: ${failedCount} van ${duePosts.length} posts mislukt`,
         level: "warning",
         extra: { synced: syncedCount, failed: failedCount, total: duePosts.length, failures: graphFailures },
+        accessToken: currentAccessToken,
       })
     } else {
       await sentryCapture({
         message: `sync-post-insights: run voltooid, ${syncedCount} posts gesynchroniseerd`,
         level: "info",
         extra: { synced: syncedCount, total: duePosts.length },
+        accessToken: currentAccessToken,
       })
     }
 
@@ -228,7 +244,7 @@ Deno.serve(async (req) => {
     )
   } catch (err) {
     // Alleen na redactie loggen; de respons bevat geen details.
-    console.error("[sync-post-insights] Onverwachte fout:", redact(String(err)))
+    console.error("[sync-post-insights] Onverwachte fout:", redact(String(err), currentAccessToken))
     return jsonResponse({ error: "Onverwachte fout" }, 500)
   }
 })

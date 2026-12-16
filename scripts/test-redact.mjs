@@ -19,6 +19,15 @@ const cases = [
   ["token-waarde zonder label", `Het token is ${SECRET} en verder tekst`],
 ]
 
+// Ronde 4: token als argument, gecodeerde en ongeldige reeksen.
+// Elk van deze moet [redacted] geven.
+const FAKE = "FAKE_SECRET"
+const round4 = [
+  ["a) %-gecodeerde token-waarde (FAKE_SECRET) met token als argument", "%46%41%4B%45%5F%53%45%43%52%45%54", FAKE],
+  ["b) ongeldige %ZZ + %61ccess_token=FAKE_SECRET", "%ZZ %61ccess_token=FAKE_SECRET", FAKE],
+  ["c) \\u0061ccess_token=FAKE_SECRET", "\\u0061ccess_token=FAKE_SECRET", FAKE],
+]
+
 // Dit moet WEL onveranderd blijven (geen token, dus geen redactie).
 const passThrough = [
   ["gewone foutcode", "code 190 type OAuthException"],
@@ -31,6 +40,13 @@ for (const [label, input] of cases) {
   const ok = out === "[redacted]" && !out.includes(SECRET)
   if (!ok) failed += 1
   console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     uit: ${out}`)
+}
+
+for (const [label, input, token] of round4) {
+  const out = redact(input, token)
+  const ok = out === "[redacted]" && !out.includes(FAKE)
+  if (!ok) failed += 1
+  console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     in:  ${input}\n     uit: ${out}`)
 }
 
 for (const [label, input] of passThrough) {

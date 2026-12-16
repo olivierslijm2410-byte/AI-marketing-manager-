@@ -70,5 +70,48 @@ for (const [label, input] of passThrough) {
   console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     uit: ${out}`)
 }
 
+// Ronde 6: decode-limiet is fail-closed. Meer lagen dan MAX_DECODE_ROUNDS = hele tekst redigeren.
+// Basis met een spatie, zodat elke encoderingslaag echt iets verandert (%20 -> %2520 -> ...).
+// Zonder fail-closed zou de limiet deze tekst ongewijzigd laten.
+let sixLayers = "FAKE SECRET"
+for (let i = 0; i < 6; i++) sixLayers = encodeURIComponent(sixLayers)
+let sevenLayers = "FAKE SECRET"
+for (let i = 0; i < 7; i++) sevenLayers = encodeURIComponent(sevenLayers)
+
+const round6 = [
+  ['a) redact("%252525252546AKE_SECRET", "FAKE_SECRET")', "%252525252546AKE_SECRET", FAKE],
+  [`b) zes encoderingslagen (${sixLayers.length} tekens), token FAKE_SECRET`, sixLayers, FAKE],
+  [`c) zeven encoderingslagen (${sevenLayers.length} tekens), token FAKE_SECRET`, sevenLayers, FAKE],
+]
+
+for (const [label, input, token] of round6) {
+  const out = redact(input, token)
+  const ok = out === "[redacted]" && !out.includes(FAKE)
+  if (!ok) failed += 1
+  console.log(`${ok ? "OK  " : "FAIL"} ${label}\n     uit: ${out}`)
+}
+
+// Controle: gewone tekst zonder geheim wordt NIET weggemaakt.
+const plainControl = [["gewone foutcode 190", "gewone foutcode 190"]]
+for (const [label, input] of plainControl) {
+  const out = redact(input)
+  const ok = out === input
+  if (!ok) failed += 1
+  console.log(`${ok ? "OK  " : "FAIL"} ${label} (ongewijzigd)\n     uit: ${out}`)
+}
+
+// Tokenwaarde zonder label: alleen met het token als argument.
+{
+  const withArg = redact("FAKE_SECRET", "FAKE_SECRET")
+  const okArg = withArg === "[redacted]"
+  if (!okArg) failed += 1
+  console.log(`${okArg ? "OK  " : "FAIL"} redact("FAKE_SECRET", "FAKE_SECRET")\n     uit: ${withArg}`)
+
+  const noArg = redact("FAKE_SECRET")
+  const okNoArg = noArg === "FAKE_SECRET"
+  if (!okNoArg) failed += 1
+  console.log(`${okNoArg ? "OK  " : "FAIL"} redact("FAKE_SECRET") zonder argument ongewijzigd — BEKENDE BEPERKING\n     uit: ${noArg}`)
+}
+
 console.log(failed === 0 ? "\nRESULTAAT: alle tests geslaagd" : `\nRESULTAAT: ${failed} test(s) mislukt`)
 process.exit(failed === 0 ? 0 : 1)

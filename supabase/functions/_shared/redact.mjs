@@ -24,15 +24,19 @@ function decodeUnicodeEscapes(text) {
   return text.replace(UNICODE_ESCAPE, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
 }
 
-// Herhaalt decoderen tot de tekst niet meer verandert (max. 5 rondes voor dubbele/triple codering).
+// Decodeert in een lus tot de tekst stabiel is. Blijft de tekst na MAX_DECODE_ROUNDS
+// nog veranderen, dan gooit de functie een fout: fail-closed, de hele tekst wordt
+// dan geredigeerd. De limiet wordt bewust niet verhoogd als "oplossing".
+const MAX_DECODE_ROUNDS = 5
+
 function decodeRepeatedly(text) {
   let current = String(text)
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < MAX_DECODE_ROUNDS; i++) {
     const next = decodeUnicodeEscapes(decodePercentRuns(current))
-    if (next === current) break
+    if (next === current) return current
     current = next
   }
-  return current
+  throw new Error("decode-limiet bereikt")
 }
 
 // true = de tekst moet worden geredigeerd (inclusief fail-closed bij een decodeerfout).
@@ -50,6 +54,11 @@ export function containsToken(text, accessToken) {
 }
 
 // Geeft de tekst terug, of "[redacted]" als er een token in zit of decoderen faalt.
+//
+// BEKENDE BEPERKING: een tokenwaarde ZONDER label (bv. alleen "FAKE_SECRET") wordt
+// alleen weggemaakt als het token als tweede argument wordt meegegeven. De helper
+// raadt geen onbekende geheimen; dat kan niet betrouwbaar. Geef daarom altijd het
+// token van het kanaal mee waar het kan voorkomen.
 export function redact(text, accessToken) {
   const s = String(text)
   return containsToken(s, accessToken) ? REDACTED : s

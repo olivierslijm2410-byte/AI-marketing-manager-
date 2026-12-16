@@ -115,6 +115,7 @@ async function failAttempt(
   currentRetryCount: number,
   errorCode: keyof typeof RETRY_POLICY,
   errorMessage: string,
+  accessToken: string | null = null,
 ): Promise<{ final: boolean }> {
   const policy = RETRY_POLICY[errorCode]
   const nextRetryCount = currentRetryCount + 1
@@ -140,6 +141,7 @@ async function failAttempt(
     level: isFinal ? "error" : "warning",
     tags: { post_id: postId, error_code: errorCode },
     extra: { retry_count: nextRetryCount, error_message: errorMessage },
+    accessToken,
   })
 
   return { final: isFinal }
@@ -156,6 +158,7 @@ async function sentryCapture(params: {
   level: "info" | "warning" | "error"
   tags?: Record<string, string>
   extra?: Record<string, unknown>
+  accessToken?: string | null
 }): Promise<void> {
   const dsn = Deno.env.get("SENTRY_DSN")
   if (!dsn) return
@@ -171,12 +174,12 @@ async function sentryCapture(params: {
     const itemHeader = JSON.stringify({ type: "event" })
     // Alles naar Sentry gaat door de redactie-helper (geen tokens, geen Graph-respons).
     const safeValues = (obj: Record<string, unknown> | undefined) =>
-      obj && Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "string" ? redact(v) : v]))
+      obj && Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, typeof v === "string" ? redact(v, params.accessToken) : v]))
     const eventPayload = JSON.stringify({
       event_id: eventId,
       timestamp: new Date().toISOString(),
       level: params.level,
-      message: redact(params.message),
+      message: redact(params.message, params.accessToken),
       logger: "publish-post",
       platform: "other",
       tags: safeValues(params.tags),
@@ -195,7 +198,12 @@ async function sentryCapture(params: {
 
 // Punt van geen-terugkeer. Zodra het publicatieverzoek naar Instagram is verstuurd,
 // weten we niet zeker of de post is geplaatst. Dan: geen retry en de claim blijft staan.
-async function markOutcomeUnknown(supabaseAdmin: SupabaseClient, postId: string, step: string): Promise<void> {
+async function markOutcomeUnknown(
+  supabaseAdmin: SupabaseClient,
+  postId: string,
+  step: string,
+  accessToken: string | null = null,
+): Promise<void> {
   await supabaseAdmin
     .from("posts")
     .update({
@@ -212,6 +220,7 @@ async function markOutcomeUnknown(supabaseAdmin: SupabaseClient, postId: string,
     level: "error",
     tags: { post_id: postId, error_code: "uitkomst_onbekend" },
     extra: { step },
+    accessToken,
   })
 }
 
@@ -283,6 +292,7 @@ Deno.serve(async (req) => {
           message: "publish-post: verlopen claim, handmatige controle nodig (uitkomst_onbekend)",
           level: "error",
           tags: { post_id, error_code: "uitkomst_onbekend" },
+          accessToken: currentAccessToken,
         })
         return jsonResponse({ message: "Verlopen claim gemarkeerd als mislukt; handmatige controle nodig." }, 200)
       }
@@ -312,26 +322,26 @@ Deno.serve(async (req) => {
       .maybeSingle<ChannelRow>()
 
     if (channelError) {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Kon kanaal niet ophalen.")
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Kon kanaal niet ophalen.", currentAccessToken)
       return jsonResponse({ error: "no_channel", final: result.final }, 200)
     }
     if (!channel?.access_token || !channel.instagram_account_id) {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Geen actieve Instagram-koppeling.")
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Geen actieve Instagram-koppeling.", currentAccessToken)
       return jsonResponse({ error: "no_channel", final: result.final }, 200)
     }
     // Bewust brede afhandeling (optie 1 uit de blueprint): elke auth-gerelateerde
     // fout bij Meta wordt hieronder ook als token_expired geclassificeerd, niet
     // alleen een letterlijk verlopen token_expires_at.
     if (channel.token_expires_at && new Date(channel.token_expires_at) < new Date()) {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "token_expired", "Instagram-token is verlopen.")
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "token_expired", "Instagram-token is verlopen.", currentAccessToken)
       return jsonResponse({ error: "token_expired", final: result.final }, 200)
     }
     if (!claimed.image_url) {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "missing_image", "Post heeft geen afbeelding.")
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "missing_image", "Post heeft geen afbeelding.", currentAccessToken)
       return jsonResponse({ error: "missing_image", final: result.final }, 200)
     }
     if (!claimed.caption) {
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "missing_caption", "Post heeft geen caption.")
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "missing_caption", "Post heeft geen caption.", currentAccessToken)
       return jsonResponse({ error: "missing_caption", final: result.final }, 200)
     }
 
@@ -349,7 +359,7 @@ Deno.serve(async (req) => {
 
     if (!createRes.ok || !createData.id) {
       const errorCode = classifyMetaError(createData?.error)
-      await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, metaCodeText(createData?.error))
+      await failAttempt(supabaseAdmin, post_id, claimed.retry_count, errorCode, metaCodeText(createData?.error), currentAccessToken)
       return jsonResponse({ error: "Container aanmaken mislukt", error_code: errorCode }, 200)
     }
 
@@ -369,7 +379,7 @@ Deno.serve(async (req) => {
     if (statusCode !== "FINISHED") {
       // Alleen een kort numeriek statuscode-getal mag in de database of Sentry komen.
       const safeStatus = /^\d{1,4}$/.test(String(statusCode)) ? String(statusCode) : "onbekend"
-      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "temporary_error", `Container-status: ${safeStatus} na ${attempts} pogingen.`)
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "temporary_error", `Container-status: ${safeStatus} na ${attempts} pogingen.`, currentAccessToken)
       return jsonResponse({ error: "temporary_error", final: result.final }, 200)
     }
 
@@ -385,7 +395,7 @@ Deno.serve(async (req) => {
 
     if (!publishRes.ok || !publishData.id) {
       // Geen retry: we weten niet zeker of Instagram de post toch heeft geplaatst.
-      await markOutcomeUnknown(supabaseAdmin, post_id, "media_publish (geen geldige respons)")
+      await markOutcomeUnknown(supabaseAdmin, post_id, "media_publish (geen geldige respons)", currentAccessToken)
       return jsonResponse({ error: "uitkomst_onbekend", final: true }, 200)
     }
 
@@ -441,6 +451,7 @@ Deno.serve(async (req) => {
         level: "error",
         tags: { post_id, error_code: "manual_review_required" },
         extra: { instagram_media_id: publishData.id, last_update_error: lastUpdateError },
+        accessToken: currentAccessToken,
       })
 
       return jsonResponse(
@@ -454,6 +465,7 @@ Deno.serve(async (req) => {
       level: "info",
       tags: { post_id, error_code: "none" },
       extra: { retry_count: claimed.retry_count, instagram_media_id: publishData.id },
+      accessToken: currentAccessToken,
     })
 
     return jsonResponse({ success: true, instagram_media_id: publishData.id }, 200)
@@ -466,7 +478,7 @@ Deno.serve(async (req) => {
 
     // Na verzending: uitkomst onbekend, dus geen retry en geen vrijgave van de claim.
     if (sentPublish && unknownOutcomeGuard) {
-      await markOutcomeUnknown(unknownOutcomeGuard.client, unknownOutcomeGuard.postId, "onverwachte fout na verzenden")
+      await markOutcomeUnknown(unknownOutcomeGuard.client, unknownOutcomeGuard.postId, "onverwachte fout na verzenden", currentAccessToken)
       return jsonResponse({ error: "uitkomst_onbekend", final: true }, 200)
     }
 

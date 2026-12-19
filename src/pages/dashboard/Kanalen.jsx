@@ -260,7 +260,12 @@ export default function Kanalen() {
               </button>
             </div>
           ) : (
-            <p>✅ Verbonden (account-id: {instagramChannel.instagram_account_id})</p>
+            <div>
+              <p>✅ Verbonden (account-id: {instagramChannel.instagram_account_id})</p>
+              <button type="button" onClick={handleConnectInstagram}>
+                Opnieuw koppelen
+              </button>
+            </div>
           )
         ) : (
           <button type="button" onClick={handleConnectInstagram}>

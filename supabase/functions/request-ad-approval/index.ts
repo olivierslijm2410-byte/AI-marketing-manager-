@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { isKillswitchActive } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -74,6 +75,11 @@ Deno.serve(async (req) => {
     }
 
     const supabaseAdmin: SupabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey)
+
+    // Killswitch: geen nieuwe goedkeuringsronde zolang de noodstop actief is (fail-closed).
+    if (await isKillswitchActive(supabaseAdmin, user.id)) {
+      return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om een goedkeuring aan te vragen." }, 423)
+    }
 
     const { campaign_id }: RequestAdApprovalRequest = await req.json()
     if (!campaign_id) {

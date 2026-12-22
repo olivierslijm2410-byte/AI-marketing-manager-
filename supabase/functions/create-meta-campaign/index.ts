@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { isKillswitchActive, pauseOnMeta } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -157,6 +158,11 @@ Deno.serve(async (req) => {
     }
 
     const supabaseAdmin: SupabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey)
+
+    // Killswitch: geen nieuwe campagnes op Meta zolang de noodstop actief is (fail-closed).
+    if (await isKillswitchActive(supabaseAdmin, user.id)) {
+      return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om campagnes aan te maken." }, 423)
+    }
 
     const { campaign_id }: CreateMetaCampaignRequest = await req.json()
     if (!campaign_id) {
@@ -402,6 +408,25 @@ Deno.serve(async (req) => {
     // Alles gelukt: campagne staat nu als PAUSED op Meta, geen geld uitgegeven.
     // Bewust GEEN status 'actief' hier — dat vereist een aparte, expliciete
     // "zet live"-actie die nog niet bestaat (zie plan-toelichting Stap 3).
+
+    // Als de killswitch tijdens het aanmaken is ingeschakeld, pauzeren we deze
+    // nieuwe campagne direct en bevestigd op Meta. Dat voorkomt een gat tussen de check hierboven en de opslag.
+    if (await isKillswitchActive(supabaseAdmin, user.id)) {
+      const pause = await pauseOnMeta({ metaId: createdCampaignId, token: Deno.env.get("META_ADS_SYSTEM_USER_TOKEN") ?? "" })
+      if (pause.status !== "bevestigd") {
+        // Meta-ID opslaan, zodat een volgende noodstop deze campagne opnieuw controleert.
+        await supabaseAdmin
+          .from("ads_campaigns")
+          .update({ meta_campaign_id: createdCampaignId, status: "mislukt", meta_error: "noodstop_tijdens_aanmaken", updated_at: new Date().toISOString() })
+          .eq("id", campaign.id)
+        console.error(`[create-meta-campaign] Killswitch actief maar campagne ${createdCampaignId} niet bevestigd gepauzeerd (${pause.reden}).`)
+        return jsonResponse(
+          { error: "De noodstop is tijdens het aanmaken geactiveerd; de nieuwe campagne moet handmatig in Meta gecontroleerd worden.", meta_campaign_id: createdCampaignId },
+          409,
+        )
+      }
+    }
+
     const { error: updateError } = await supabaseAdmin
       .from("ads_campaigns")
       .update({

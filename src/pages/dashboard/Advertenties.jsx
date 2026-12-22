@@ -568,15 +568,19 @@ export default function Advertenties() {
 
     const { ok, data } = await callAdsFunction('pause-all-ad-campaigns', {})
 
+    // Ook bij een gedeeltelijke fout komen de bevestigde campagnes terug. Die tonen we als gepauzeerd;
+    // de rest blijft staan en de gebruiker kan opnieuw proberen (de noodstop blijft actief).
+    const confirmedIds = data.campaign_ids ?? []
+    setCampaigns((prev) => prev.map((c) => (confirmedIds.includes(c.id) ? { ...c, status: 'gepauzeerd' } : c)))
+
     if (!ok) {
+      setKillPausedCount(confirmedIds.length)
       setKillStep('error')
       setKillError(data.error || PAUSE_ERROR_MESSAGE)
       return
     }
 
-    const pausedIds = data.campaign_ids ?? []
-    setCampaigns((prev) => prev.map((c) => (pausedIds.includes(c.id) ? { ...c, status: 'gepauzeerd' } : c)))
-    setKillPausedCount(data.paused_count ?? pausedIds.length)
+    setKillPausedCount(data.paused_count ?? confirmedIds.length)
     setKillStep('done')
   }
 

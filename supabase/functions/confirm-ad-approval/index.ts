@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { isKillswitchActive } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -112,6 +113,11 @@ Deno.serve(async (req) => {
     }
     if (!["goedkeuren", "afwijzen"].includes(decision)) {
       return jsonResponse({ error: "decision moet 'goedkeuren' of 'afwijzen' zijn." }, 400)
+    }
+
+    // Killswitch: geen nieuwe goedkeuring zolang de noodstop actief is. Afwijzen blijft mogelijk.
+    if (decision === "goedkeuren" && (await isKillswitchActive(supabaseAdmin, user.id))) {
+      return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om campagnes goed te keuren." }, 423)
     }
 
     // Stap 1: haal de audit-regel op die dit token uitgaf. Nog niets aanpassen.

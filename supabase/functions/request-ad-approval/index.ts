@@ -1,6 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
-import { isKillswitchActive } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,13 +7,8 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 }
 
-// Een aangevraagde goedkeuring is maar kort geldig — voorkomt dat een oude,
-// niet-gebruikte goedkeuring later alsnog verzilverd kan worden.
+// Een aangevraagde goedkeuring is maar kort geldig.
 const APPROVAL_VALIDITY_MINUTES = 15
-
-interface RequestAdApprovalRequest {
-  campaign_id: string
-}
 
 interface AdsCampaignRow {
   id: string
@@ -34,8 +28,6 @@ function jsonResponse(body: unknown, status: number): Response {
   })
 }
 
-// De exacte waarden die de gebruiker straks moet terugsturen bij het bevestigen —
-// dit is wat er daadwerkelijk wordt goedgekeurd, niet een losse budgetwaarde.
 function buildProposedValueSnapshot(campaign: AdsCampaignRow) {
   return {
     name: campaign.name,
@@ -74,57 +66,43 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Geen geldige sessie. Log opnieuw in." }, 401)
     }
 
-    const supabaseAdmin: SupabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey)
+    const admin: SupabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey)
 
-    // Killswitch: geen nieuwe goedkeuringsronde zolang de noodstop actief is (fail-closed).
-    if (await isKillswitchActive(supabaseAdmin, user.id)) {
-      return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om een goedkeuring aan te vragen." }, 423)
-    }
-
-    const { campaign_id }: RequestAdApprovalRequest = await req.json()
+    const { campaign_id } = (await req.json().catch(() => ({}))) as { campaign_id?: string }
     if (!campaign_id) {
       return jsonResponse({ error: "campaign_id is verplicht." }, 400)
     }
 
-    // Campagne moet van deze gebruiker zijn en op status 'voorstel' staan.
-    // Geen enkele andere status mag hier een nieuwe goedkeuringsronde starten.
-    const { data: campaign, error: campaignError } = await supabaseAdmin
+    const { data: campaign, error: campaignError } = await admin
       .from("ads_campaigns")
       .select("id, user_id, status, name, objective, lifetime_budget, daily_budget, targeting_json")
       .eq("id", campaign_id)
       .eq("user_id", user.id)
       .maybeSingle<AdsCampaignRow>()
 
-    if (campaignError) {
-      return jsonResponse({ error: "Kon campagne niet ophalen." }, 500)
-    }
-    if (!campaign) {
-      return jsonResponse({ error: "Campagne niet gevonden." }, 404)
-    }
-    if (campaign.status !== "voorstel") {
-      return jsonResponse(
-        { error: `Campagne staat op status '${campaign.status}', niet klaar voor een nieuwe goedkeuringsaanvraag.` },
-        400,
-      )
-    }
+    if (campaignError) return jsonResponse({ error: "Kon campagne niet ophalen." }, 500)
+    if (!campaign) return jsonResponse({ error: "Campagne niet gevonden." }, 404)
 
     const approvalToken = crypto.randomUUID()
     const approvalExpiresAt = new Date(Date.now() + APPROVAL_VALIDITY_MINUTES * 60_000).toISOString()
     const proposedValue = buildProposedValueSnapshot(campaign)
 
-    // Status naar 'wacht_op_goedkeuring' zetten voordat de audit-regel geschreven wordt,
-    // zodat er geen venster is waarin de campagne op 'voorstel' staat mét een geldig token.
-    const { error: updateError } = await supabaseAdmin
-      .from("ads_campaigns")
-      .update({ status: "wacht_op_goedkeuring", updated_at: new Date().toISOString() })
-      .eq("id", campaign.id)
-      .eq("status", "voorstel")
-
-    if (updateError) {
-      return jsonResponse({ error: "Kon campagnestatus niet bijwerken." }, 500)
+    // ATOMISCH: vlagcontrole en 'voorstel' -> 'wacht_op_goedkeuring' in één transactie.
+    const { error: claimError } = await admin.rpc("ads_claim_activation", {
+      p_user_id: user.id,
+      p_campaign_id: campaign.id,
+      p_from_status: "voorstel",
+      p_to_status: "wacht_op_goedkeuring",
+    })
+    if (claimError) {
+      const msg = String(claimError.message ?? "")
+      if (msg.includes("killswitch_actief") || msg.includes("killswitch_ontbreekt")) {
+        return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om een goedkeuring aan te vragen." }, 423)
+      }
+      return jsonResponse({ error: "Campagne staat niet (meer) klaar voor een goedkeuringsaanvraag." }, 400)
     }
 
-    const { error: auditError } = await supabaseAdmin.from("ads_audit_log").insert({
+    const { error: auditError } = await admin.from("ads_audit_log").insert({
       user_id: user.id,
       ads_campaign_id: campaign.id,
       action: "goedkeuring_aangevraagd",
@@ -135,14 +113,19 @@ Deno.serve(async (req) => {
     })
 
     if (auditError) {
-      // Dit mag niet stilzwijgend doorgaan: zonder deze audit-regel bestaat het
-      // token nergens en kan confirm-ad-approval het nooit valideren. Campagne
-      // terugzetten naar 'voorstel' zodat de gebruiker het opnieuw kan proberen.
-      await supabaseAdmin
+      // Zonder auditregel bestaat het token nergens. Terugdraaien en CONTROLEREN dat er een rij is bijgewerkt.
+      const { data: reverted, error: revertError } = await admin
         .from("ads_campaigns")
-        .update({ status: "voorstel" })
+        .update({ status: "voorstel", updated_at: new Date().toISOString() })
         .eq("id", campaign.id)
-      return jsonResponse({ error: "Kon goedkeuringsaanvraag niet vastleggen." }, 500)
+        .eq("user_id", user.id)
+        .eq("status", "wacht_op_goedkeuring")
+        .select("id")
+      if (revertError || !reverted || reverted.length !== 1) {
+        console.error("Auditregel mislukt én terugdraaien mislukt; campagne vraagt handmatige controle.")
+        return jsonResponse({ error: "Kon de goedkeuringsaanvraag niet vastleggen en de status niet terugzetten. Neem contact op." }, 500)
+      }
+      return jsonResponse({ error: "Kon goedkeuringsaanvraag niet vastleggen. Probeer opnieuw." }, 500)
     }
 
     return jsonResponse(
@@ -154,7 +137,8 @@ Deno.serve(async (req) => {
       },
       200,
     )
-  } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
+  } catch {
+    console.error("request-ad-approval: onverwachte fout")
+    return jsonResponse({ error: "Onverwachte fout." }, 500)
   }
 })

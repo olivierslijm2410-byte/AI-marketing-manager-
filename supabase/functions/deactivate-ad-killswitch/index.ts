@@ -47,28 +47,30 @@ Deno.serve(async (req) => {
 
     const supabaseAdmin: SupabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey)
 
-    const { error: flagError } = await supabaseAdmin
-      .from("ads_killswitch")
-      .upsert({ user_id: user.id, active: false, updated_at: new Date().toISOString() }, { onConflict: "user_id" })
-
+    // Vlag uitzetten via de RPC (rijslot). Campagnes worden NIET hervat.
+    const { error: flagError } = await supabaseAdmin.rpc("ads_set_killswitch", { p_user_id: user.id, p_active: false })
     if (flagError) {
       return jsonResponse({ error: "Kon de noodstop niet uitschakelen. Probeer opnieuw.", killswitch_active: true }, 500)
     }
 
-    // Auditlog is best-effort: het uitzetten van de vlag mag daar niet op stuk gaan.
-    const { error: auditError } = await supabaseAdmin.from("ads_audit_log").insert({
-      user_id: user.id,
-      approved_by_user_id: user.id,
-      ads_campaign_id: null,
-      action: "kill_switch",
-      new_value: { active: false },
-      result: "success",
-    })
-    if (auditError) console.error("Kon uitschakel-auditregel niet wegschrijven:", auditError)
+    // Auditlog: best-effort, en alleen als de vlag echt is bijgewerkt.
+    try {
+      const { error: auditError } = await supabaseAdmin.from("ads_audit_log").insert({
+        user_id: user.id,
+        approved_by_user_id: user.id,
+        ads_campaign_id: null,
+        action: "kill_switch",
+        new_value: { active: false },
+        result: "success",
+      })
+      if (auditError) console.error("Uitschakel-auditregel kon niet worden weggeschreven")
+    } catch {
+      console.error("Onverwachte fout bij uitschakel-audit")
+    }
 
     return jsonResponse({ killswitch_active: false }, 200)
-  } catch (err) {
-    console.error("deactivate-ad-killswitch onverwachte fout:", String(err))
+  } catch {
+    console.error("deactivate-ad-killswitch: onverwachte fout")
     return jsonResponse({ error: "Onverwachte fout." }, 500)
   }
 })

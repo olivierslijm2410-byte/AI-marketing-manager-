@@ -122,7 +122,7 @@ async function callClaude(
     if (isTimeout) {
       throw new Error(`${label}: timeout na ${CLAUDE_TIMEOUT_MS}ms zonder antwoord van Anthropic API`)
     }
-    throw new Error(`${label}: netwerkfout bij Anthropic API (${String(err)})`)
+    throw new Error(`${label}: netwerkfout bij Anthropic API`)
   } finally {
     clearTimeout(timeoutId)
   }
@@ -379,6 +379,15 @@ Deno.serve(async (req) => {
       )
     }
 
+    // Killswitch-vlag initialiseren (inactief). Zonder rij blokkeren alle activaties (fail-closed),
+    // dus deze rij moet bestaan voordat een campagne ooit geactiveerd kan worden.
+    const { error: flagInitError } = await supabaseAdmin
+      .from("ads_killswitch")
+      .upsert({ user_id: user.id, active: false }, { onConflict: "user_id", ignoreDuplicates: true })
+    if (flagInitError) {
+      return jsonResponse({ error: "Kon de noodstop-status niet initialiseren. Probeer opnieuw." }, 500)
+    }
+
     // Stap 5: voorstel opslaan als ads_campaigns-rij met status 'voorstel' — nog niets uitgevoerd
     const { data: insertedCampaign, error: insertCampaignError } = await supabaseAdmin
       .from("ads_campaigns")
@@ -419,7 +428,8 @@ Deno.serve(async (req) => {
     }
 
     return jsonResponse({ id: insertedCampaign.id, proposal: approvedProposal }, 200)
-  } catch (err) {
-    return jsonResponse({ error: "Onverwachte fout", details: String(err) }, 500)
+  } catch {
+    console.error("generate-ad-proposal: onverwachte fout")
+    return jsonResponse({ error: "Onverwachte fout." }, 500)
   }
 })

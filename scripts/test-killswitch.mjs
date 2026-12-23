@@ -287,8 +287,8 @@ check("goedkeuring: andere fout is geen killswitch-fout", !isKillswitchBlockMess
 {
   const runner = readFileSync(new URL("./test-ads-migrations.sh", import.meta.url), "utf8")
   const files = [...runner.matchAll(/supabase\/migrations\/([\w.-]+\.sql)/g)].map((m) => m[1])
-  const verwacht = ["20261222090000_create_ads_tables.sql", "20261222100000_ads_killswitch.sql", "20261223160000_edit_ad_proposals.sql", "20261223170000_ads_atomic_approval.sql", "20261223180000_meta_object_verwijdering.sql"]
-  check("migraties: runner verwijst naar de vijf verwachte migratiebestanden", files.length === 5 && verwacht.every((f) => files.includes(f)), files.join(","))
+  const verwacht = ["20261222090000_create_ads_tables.sql", "20261222100000_ads_killswitch.sql", "20261223160000_edit_ad_proposals.sql", "20261223170000_ads_atomic_approval.sql", "20261223180000_meta_object_verwijdering.sql", "20261223190000_meta_verwijdering_gestart.sql"]
+  check("migraties: runner verwijst naar de zes verwachte migratiebestanden", files.length === 6 && verwacht.every((f) => files.includes(f)), files.join(","))
   check("migraties: alle bestanden in de runner bestaan", files.every((f) => existsSync(new URL(`../supabase/migrations/${f}`, import.meta.url))))
   check("migraties: versies liggen na de laatste productie-migratie (20261216212244)", files.every((f) => f.slice(0, 14) > "20261216212244"), files.join(","))
 }

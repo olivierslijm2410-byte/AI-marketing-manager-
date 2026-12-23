@@ -150,18 +150,20 @@ Deno.serve(async (req) => {
     // leesfout is 'fout' en nooit een succes.
     type RegisterStaat =
       | { staat: "verwijderd" }
+      | { staat: "lopend" }
       | { staat: "handmatig"; objecten: string[] }
       | { staat: "niet_verwijderd" }
       | { staat: "fout" }
     const leesRegister = async (metaId: string): Promise<RegisterStaat> => {
       const { data: row, error } = await admin
         .from("ads_meta_objecten")
-        .select("meta_campaign_id, user_id, campaign_id, verwijderd_bevestigd_at, verwijder_uitkomsten")
+        .select("meta_campaign_id, user_id, campaign_id, verwijderd_bevestigd_at, verwijder_uitkomsten, verwijdering_gestart_at")
         .eq("meta_campaign_id", metaId)
         .eq("user_id", user.id)
         .maybeSingle()
       if (error || !row) return { staat: "fout" }
-      if (!row.verwijderd_bevestigd_at) return { staat: "niet_verwijderd" }
+      // Een gestarte cleanup zonder verwijderbevestiging loopt of is onderbroken: nooit volledig.
+      if (!row.verwijderd_bevestigd_at) return row.verwijdering_gestart_at ? { staat: "lopend" } : { staat: "niet_verwijderd" }
       const beoordeling = splitRegistryRows([{ ...row, user_id: user.id }], user.id)
       if (beoordeling.verwijderdOk.length === 1) return { staat: "verwijderd" }
       return { staat: "handmatig", objecten: beoordeling.handmatig[0]?.objecten ?? ["onbekend"] }
@@ -175,8 +177,9 @@ Deno.serve(async (req) => {
       if (staat.staat === "verwijderd") {
         return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "verwijderd" }, dbOk: true }
       }
-      if (staat.staat === "handmatig") {
-        return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "onbekend", reden: "handmatige_controle_nodig", objecten: staat.objecten }, dbOk: false }
+      if (staat.staat === "handmatig" || staat.staat === "lopend") {
+        const objecten = staat.staat === "handmatig" ? staat.objecten : ["verwijdering_lopend"]
+        return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "onbekend", reden: "handmatige_controle_nodig", objecten }, dbOk: false }
       }
       return null
     }
@@ -257,6 +260,7 @@ Deno.serve(async (req) => {
             .eq("meta_campaign_id", target.metaId)
             .eq("user_id", user.id)
             .is("verwijderd_bevestigd_at", null)
+            .is("verwijdering_gestart_at", null)
             .select("meta_campaign_id")
           if (progressError || !registryWriteOk(progress)) {
             const r = uitRegister(target, await leesRegister(target.metaId))

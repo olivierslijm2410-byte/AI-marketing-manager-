@@ -41,6 +41,7 @@ const cfg = {
   deletionRecordFails: 0, // aantal mislukte aanroepen van ads_record_meta_deletion
   onPauseVerify: null as null | ((id: string) => void), // haak: draait na de Meta-PAUSED-bevestiging, vóór de databaseupdate
   registryReadFails: false, // lezen van ads_meta_objecten faalt
+  gestartFails: false, // schrijven van de cleanup-markering (verwijdering_gestart_at) faalt
 }
 function resetCfg() {
   cfg.registryInsertFails = 0
@@ -61,6 +62,7 @@ function resetCfg() {
   cfg.deletionRecordFails = 0
   cfg.onPauseVerify = null
   cfg.registryReadFails = false
+  cfg.gestartFails = false
 }
 
 function json(body: unknown, status = 200): Response {
@@ -121,6 +123,9 @@ function restHandle(url: URL, method: string, headers: Headers, bodyText: string
     const patch = JSON.parse(bodyText)
     if (table === "ads_campaigns" && cfg.campaignPatchZero) return json([])
     if (table === "ads_meta_objecten" && cfg.registryPatchZero) return json([])
+    if (table === "ads_meta_objecten" && cfg.gestartFails && "verwijdering_gestart_at" in patch) {
+      return json({ message: "mock: markering mislukt" }, 500)
+    }
     if (table === "ads_meta_objecten" && cfg.registryProgressZero && "bevestigd_gepauzeerd_at" in patch) return json([])
     for (const r of matched) Object.assign(r, patch)
     return json(headers.get("Prefer")?.includes("return=representation") ? matched : undefined, headers.get("Prefer")?.includes("return=representation") ? 200 : 204)
@@ -882,6 +887,79 @@ seedRace("mislukt", "handmatige_controle_nodig")
   const r = await callFn(pauseAll, {})
   const b = await r.json()
   check("race RC7: lokale status handmatig = geen 200", r.status !== 200 && b.volledig === false, `status ${r.status} ${JSON.stringify(b)}`)
+}
+
+// ================= Lopende cleanup: duurzame markering vóór externe verwijdering =================
+// G1 (1): cleanup begint vóór de PAUSED-verificatie. Markering gezet, nog geen verwijderbevestiging -> nooit volledig.
+seedRace()
+cfg.onPauseVerify = (id) => {
+  if (id !== "M-R" || !cfg.onPauseVerify) return
+  cfg.onPauseVerify = null
+  const r = db.ads_meta_objecten.find((x) => x.meta_campaign_id === "M-R")
+  if (r) r.verwijdering_gestart_at = new Date().toISOString()
+}
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("lopend G1: cleanup gestart vóór verificatie = geen 200", r.status !== 200, `status ${r.status}`)
+  check("lopend G1 (4): volledig = false", b.volledig === false, JSON.stringify(b))
+  check("lopend G1: lopende verwijdering zichtbaar als handmatige controle", (b.niet_bevestigd ?? []).some((m: Row) => m.reden === "handmatige_controle_nodig" && m.meta_campaign_id === "M-R"), JSON.stringify(b.niet_bevestigd))
+}
+
+// G2 (2 + 3): Meta-pauze slaagt; cleanup registreert daarna de campagne als verwijderd met een onbevestigd onderdeel.
+seedRace()
+cfg.onPauseVerify = (id) => {
+  if (id !== "M-R" || !cfg.onPauseVerify) return
+  cfg.onPauseVerify = null
+  const r = db.ads_meta_objecten.find((x) => x.meta_campaign_id === "M-R")
+  const nu = new Date().toISOString()
+  if (r) { r.verwijdering_gestart_at = nu; r.verwijderd_bevestigd_at = nu; r.verwijder_uitkomsten = open }
+}
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("lopend G2 (2+3): child-verwijdering mislukt na PAUSED = geen 200", r.status !== 200, `status ${r.status}`)
+  check("lopend G2 (4): volledig = false", b.volledig === false, JSON.stringify(b))
+  check("lopend G2: onbevestigd onderdeel AS1 als open object-ID", JSON.stringify(b.niet_bevestigd ?? []).includes("AS1"), JSON.stringify(b.niet_bevestigd))
+}
+
+// G3: herhaalde killswitch met het open onderdeel: onvolledig blijft, en het verwijderde ID wordt niet opnieuw gepauzeerd.
+cfg.metaCalls = []
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("lopend G3 (5): herhaalde killswitch blijft onvolledig", r.status !== 200 && b.volledig === false, `status ${r.status}`)
+  check("lopend G3: geen PAUSED op het verwijderde ID", pausedOn("M-R") === 0, JSON.stringify(cfg.metaCalls.map((c) => c.method + " " + c.path)))
+}
+
+// G4 (5): herstel: het onderdeel wordt alsnog bevestigd verwijderd; herhaalde killswitch wordt volledig.
+{
+  const r = db.ads_meta_objecten.find((x) => x.meta_campaign_id === "M-R")
+  if (r) r.verwijder_uitkomsten = alles
+  cfg.metaCalls = []
+  const k1 = await callFn(pauseAll, {})
+  const b1 = await k1.json()
+  check("lopend G4 (5): na herstel = 200 volledig", k1.status === 200 && b1.volledig === true, `status ${k1.status} ${JSON.stringify(b1)}`)
+  check("lopend G4: geen PAUSED op het verwijderde ID na herstel", pausedOn("M-R") === 0)
+  const k2 = await callFn(pauseAll, {})
+  check("lopend G4: nog een killswitch-run blijft 200 volledig", k2.status === 200, `status ${k2.status}`)
+}
+
+// G5: cleanup-markering schrijven faalt in de aanmaakroute -> er wordt NIETS bij Meta verwijderd.
+seedCreate()
+cfg.adsetTargetingOverride = { ...mismatchTargeting, age_min: 25 }
+cfg.deleteResponse = { status: 200, body: { success: true } }
+cfg.gestartFails = true
+cfg.metaCalls = []
+{
+  const c = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("lopend G5: markering mislukt = 500 (geen teruggedraaid-succes)", c.status === 500, `status ${c.status}`)
+  check("lopend G5: geen externe verwijderaanroep voor de campagne", cfg.metaCalls.filter((x) => x.method === "POST" && x.path === "/M-NEW").length === 0, JSON.stringify(cfg.metaCalls.map((x) => x.method + " " + x.path)))
+  cfg.gestartFails = false
+  cfg.metaCalls = []
+  const k = await callFn(pauseAll, {})
+  const kb = await k.json()
+  check("lopend G5: killswitch blijft onvolledig (handmatige controle)", k.status === 502 && kb.volledig === false, `status ${k.status} ${JSON.stringify(kb)}`)
 }
 
 console.log(`\n${failures === 0 ? `Alle ${passes} end-to-end tests geslaagd.` : `${failures} test(s) mislukt, ${passes} geslaagd.`}`)

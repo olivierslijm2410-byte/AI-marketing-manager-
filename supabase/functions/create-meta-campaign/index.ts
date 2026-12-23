@@ -250,7 +250,24 @@ Deno.serve(async (req) => {
       publiekeFout: string,
       bewaarMetaId: string | null,
     ) => {
-      const uitkomsten = await ruimOp(opruimen)
+      // Duurzame markering VÓÓR de eerste externe delete. Lukt die niet (of is er geen registerrij), dan wordt er
+      // niets bij Meta verwijderd: de campagne blijft in het register en de noodstop pakt haar aan.
+      const heeftOnderdelen = opruimen.some((o) => o.id)
+      let gestartOk = true
+      if (bewaarMetaId && heeftOnderdelen) {
+        const { data: gestart, error: gestartError } = await admin
+          .from("ads_meta_objecten")
+          .update({ verwijdering_gestart_at: new Date().toISOString() })
+          .eq("meta_campaign_id", bewaarMetaId)
+          .eq("user_id", user.id)
+          .is("verwijderd_bevestigd_at", null)
+          .select("meta_campaign_id")
+        gestartOk = !gestartError && (gestart ?? []).length === 1
+        if (!gestartOk) console.error("Verwijdering-markering kon niet worden vastgelegd; Meta niet aangeroepen")
+      }
+      const uitkomsten = gestartOk
+        ? await ruimOp(opruimen)
+        : opruimen.filter((o) => o.id).map((o) => ({ id: o.id as string, label: o.label, bevestigd: false }))
       const campagneUitkomst = bewaarMetaId ? uitkomsten.find((u) => u.id === bewaarMetaId) : undefined
       const campagneVerwijderd = campagneUitkomst?.bevestigd === true
       const nietBevestigd = uitkomsten.filter((u) => !u.bevestigd)
@@ -275,7 +292,7 @@ Deno.serve(async (req) => {
 
       // Handmatige controle: sla de open ID's op, zodat de noodstop en de gebruiker ze zien.
       const open = nietBevestigd.map((u) => `${u.label} (${u.id})`).join(", ")
-      const detail = `handmatige_controle_nodig (${reden}; niet bevestigd verwijderd: ${open || "geen"}${registerOk ? "" : "; registerfout"})`
+      const detail = `handmatige_controle_nodig (${reden}; niet bevestigd verwijderd: ${open || "geen"}${registerOk ? "" : "; registerfout"}${gestartOk ? "" : "; verwijdering_niet_gestart"})`
       await admin
         .from("ads_campaigns")
         .update({
@@ -293,7 +310,9 @@ Deno.serve(async (req) => {
         result: "failed",
         meta_error: detail,
       })
-      const bericht = !registerOk
+      const bericht = !gestartOk
+        ? "De verwijdering kon niet worden gestart (registerfout); er is niets bij Meta verwijderd."
+        : !registerOk
         ? "De verwijdering kon niet worden vastgelegd in de database."
         : campagneVerwijderd
           ? `De campagne is verwijderd bevestigd, maar niet alle onderdelen. Niet bevestigd: ${open}.`
@@ -337,9 +356,24 @@ Deno.serve(async (req) => {
     }
     if (!registered) {
       console.error("Meta-campagne aangemaakt, maar eigendom kon niet worden vastgelegd; verwijderen bij Meta wordt geprobeerd.")
-      const cleanedUp = await cleanup(metaCampaignId, "campagne (niet geregistreerd)")
+      // Duurzame markering op de campagne VÓÓR het verwijderen: de noodstop ziet dan een open geval (handmatige controle).
+      const { data: gemarkeerd, error: markeerError } = await admin
+        .from("ads_campaigns")
+        .update({ meta_campaign_id: metaCampaignId, meta_error: "handmatige_controle_nodig", updated_at: new Date().toISOString() })
+        .eq("id", campaign.id)
+        .eq("user_id", user.id)
+        .select("id")
+      const markeringOk = !markeerError && (gemarkeerd ?? []).length === 1
+      const cleanedUp = markeringOk ? await cleanup(metaCampaignId, "campagne (niet geregistreerd)") : false
       const outcome = creationFailureOutcome({ cleanedUp })
       if (outcome.status === "teruggedraaid") {
+        // Meta heeft de campagne bevestigd verwijderd: het tijdelijke markerings-ID hoort niet op de campagne te blijven.
+        const { error: clearError } = await admin
+          .from("ads_campaigns")
+          .update({ meta_campaign_id: null })
+          .eq("id", campaign.id)
+          .eq("user_id", user.id)
+        if (clearError) console.error("Meta-ID van teruggedraaide campagne kon niet worden leeggemaakt")
         await markFailed(outcome.metaError)
         return jsonResponse({ error: "Campagne kon niet veilig worden vastgelegd en is teruggedraaid. Probeer opnieuw." }, 500)
       }

@@ -41,6 +41,7 @@ PSQL=("${PSQL_BASE[@]}" -d "$DB_NAME" -v ON_ERROR_STOP=1)
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/20261223160000_edit_ad_proposals.sql" >/dev/null 2>&1
 "${PSQL[@]}" -f "$APPROVAL_MIG" >/dev/null
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/20261223180000_meta_object_verwijdering.sql" >/dev/null
+"${PSQL[@]}" -f "$ROOT/supabase/migrations/20261223190000_meta_verwijdering_gestart.sql" >/dev/null
 
 U='00000000-0000-0000-0000-0000000000cc'
 C='20000000-0000-0000-0000-0000000000cc'

@@ -3,7 +3,7 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
 import { metaCodeText, metaDeleteConfirmed, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 import { creationFailureOutcome } from "../_shared/killswitch.mjs"
-import { buildAdsetTargeting, parseTargeting, resolveTargeting, verifyAdsetTargeting } from "../_shared/meta-targeting.mjs"
+import { budgetToCents, buildAdsetTargeting, parseTargeting, resolveTargeting, verifyAdsetTargeting, verifySpendCap } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -129,6 +129,14 @@ Deno.serve(async (req) => {
     }
     if (!campaign.post_id) return jsonResponse({ error: "Campagne heeft geen gekoppelde post." }, 400)
 
+    // Budget vóór elke Meta-aanroep: alleen een positief bedrag dat exact in centen past.
+    let lifetimeCents: number
+    try {
+      lifetimeCents = budgetToCents(campaign.lifetime_budget)
+    } catch {
+      return jsonResponse({ error: "Het lifetime-budget moet een positief bedrag zijn met maximaal 2 decimalen." }, 400)
+    }
+
     const { data: channel, error: channelError } = await admin
       .from("channels")
       .select("id, instagram_ads_account_id, facebook_page_id, website_url")
@@ -231,7 +239,7 @@ Deno.serve(async (req) => {
         special_ad_categories: [],
         is_adset_budget_sharing_enabled: "false",
         // Externe budgetbegrenzing: Meta stopt met uitgeven zodra het lifetime-budget (in centen) is bereikt.
-        spend_cap: Math.round(campaign.lifetime_budget * 100),
+        spend_cap: lifetimeCents,
       }),
       token,
     })
@@ -285,8 +293,7 @@ Deno.serve(async (req) => {
 
     // Controle vóór live gebruik: de spend_cap moet op Meta exact staan. Anders gaat er geen advertentieset aan.
     const capRes = await metaRequest({ method: "GET", path: `/${metaCampaignId}`, params: { fields: "spend_cap" }, token })
-    const verwachteCap = Math.round(campaign.lifetime_budget * 100)
-    if (capRes.kind !== "ok" || Number(capRes.body?.spend_cap) !== verwachteCap) {
+    if (capRes.kind !== "ok" || !verifySpendCap(capRes.body?.spend_cap, lifetimeCents)) {
       const cleaned = await cleanup(metaCampaignId, "campagne (spend_cap onbevestigd)")
       await markFailed(`spend_cap_onbevestigd (${capRes.kind})`)
       return jsonResponse(

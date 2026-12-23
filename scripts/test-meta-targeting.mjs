@@ -9,6 +9,8 @@ import {
   resolveTargeting,
   buildAdsetTargeting,
   verifyAdsetTargeting,
+  budgetToCents,
+  verifySpendCap,
 } from '../supabase/functions/_shared/meta-targeting.mjs'
 
 const geldig = { locatie: 'Utrecht', leeftijd_min: 25, leeftijd_max: 45, interesses: ['koffie'] }
@@ -83,4 +85,68 @@ test('verifyAdsetTargeting: afwijkingen worden per veld gemeld', () => {
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), geo_locations: { cities: [{ key: '999' }] } }, expected), ['locatie'])
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), flexible_spec: undefined }, expected), ['interesses'])
   assert.deepEqual(verifyAdsetTargeting(undefined, expected), ['targeting_ontbreekt'])
+})
+
+// ---- Strikte vergelijking: extra landen, locaties en regels worden geweigerd ----
+const verwacht = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409' }, interests: [{ id: '6003', name: 'Koffie' }] })
+const kopie = () => structuredClone(verwacht)
+
+test('regressie: juiste stad plus land US wordt geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), geo_locations: { cities: [{ key: '2409' }], countries: ['US'] } }, verwacht), ['locatie'])
+})
+
+test('extra regio, postcode of uitsluiting wordt geweigerd', () => {
+  const extra = (geo) => verifyAdsetTargeting({ ...kopie(), geo_locations: { ...verwacht.geo_locations, ...geo } }, verwacht)
+  assert.deepEqual(extra({ regions: [{ key: '3' }] }), ['locatie'])
+  assert.deepEqual(extra({ zips: [{ key: 'NL:3511' }] }), ['locatie'])
+  assert.deepEqual(extra({ countries: [] }), [], 'lege lijst is geen afwijking')
+})
+
+test('extra criteria buiten de geo (custom audiences, uitsluitingen) worden geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), custom_audiences: [{ id: '1' }] }, verwacht), ['extra_regel:custom_audiences'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), excluded_custom_audiences: [{ id: '2' }] }, verwacht), ['extra_regel:excluded_custom_audiences'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), genders: [1] }, verwacht), ['extra_regel:genders'])
+})
+
+test('extra interesse of extra criterium in een interessespecificatie wordt geweigerd', () => {
+  const meerInteresse = { ...kopie(), flexible_spec: [{ interests: [{ id: '6003' }, { id: '999' }] }] }
+  assert.deepEqual(verifyAdsetTargeting(meerInteresse, verwacht), ['interesses'])
+  const andereSpec = { ...kopie(), flexible_spec: [{ interests: [{ id: '6003' }], behaviors: [{ id: '7' }] }] }
+  assert.deepEqual(verifyAdsetTargeting(andereSpec, verwacht), ['interesses'])
+})
+
+test('standaard Meta-velden die niet versmallen geven geen afwijking', () => {
+  const metStandaard = { ...kopie(), targeting_automation: { advantage_audience: 0 }, publisher_platforms: ['facebook', 'instagram'], device_platforms: ['mobile'] }
+  assert.deepEqual(verifyAdsetTargeting(metStandaard, verwacht), [])
+})
+
+// ---- Budget: alleen positieve gehele centen ----
+test('budgetToCents accepteert positieve bedragen met maximaal 2 decimalen', () => {
+  assert.equal(budgetToCents(100), 10000)
+  assert.equal(budgetToCents(10.5), 1050)
+  assert.equal(budgetToCents(0.01), 1)
+  assert.equal(budgetToCents('25.99'), 2599)
+})
+
+test('budgetToCents weigert subcent, nul, negatief, null en ontbrekend', () => {
+  for (const waarde of [10.005, 0.001, 0, -5, null, undefined, NaN, Infinity, '', 'abc']) {
+    assert.throws(() => budgetToCents(waarde), /ongeldig_budget/, `verwacht weigering voor ${String(waarde)}`)
+  }
+})
+
+// ---- Spend cap die Meta teruggeeft ----
+test('verifySpendCap accepteert alleen de exacte positieve cap', () => {
+  assert.equal(verifySpendCap(10000, 10000), true)
+  assert.equal(verifySpendCap('10000', 10000), true)
+  assert.equal(verifySpendCap(9999, 10000), false)
+  assert.equal(verifySpendCap('10000.5', 10000), false)
+})
+
+test('verifySpendCap weigert ontbrekende, null, nul en negatieve cap', () => {
+  assert.equal(verifySpendCap(undefined, 10000), false, 'ontbrekend')
+  assert.equal(verifySpendCap(null, 10000), false, 'null')
+  assert.equal(verifySpendCap(0, 10000), false, 'nul')
+  assert.equal(verifySpendCap('0', 10000), false, 'nul als tekst')
+  assert.equal(verifySpendCap(-10000, 10000), false, 'negatief')
+  assert.equal(verifySpendCap('', 10000), false, 'leeg')
 })

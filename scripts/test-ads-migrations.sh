@@ -56,6 +56,9 @@ echo "== Regressietests voorstel bewerken (E1-E7)"
 echo "== Regressietests atomische goedkeuring (A1-A10)"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-atomic-approval-regression.sql"
 
+echo "== Gelijktijdigheid goedkeuring (deadlocks)"
+bash "$ROOT/scripts/test-ads-concurrency.sh"
+
 echo "== Concurrency: activatie en killswitch tegelijk"
 # Sessie A houdt de claim vast (vlag uit, FOR SHARE) gedurende 3 seconden.
 # Sessie B zet de killswitch aan en moet WACHTEN tot A committed is.

@@ -69,6 +69,11 @@ declare
 begin
   perform public.ads_assert_killswitch_off(p_user_id);
 
+  -- Lockvolgorde (overal gelijk): killswitch -> campagne -> auditrijen. Zie ads_request_approval.
+  select * into v from public.ads_campaigns
+    where id = p_campaign_id and user_id = p_user_id for update;
+  if not found then raise exception 'token_ongeldig' using errcode = 'P0001'; end if;
+
   select * into a from public.ads_audit_log
     where approval_token = p_token and ads_campaign_id = p_campaign_id and user_id = p_user_id
       and action = 'goedkeuring_aangevraagd'
@@ -78,10 +83,7 @@ begin
   if a.approval_expires_at is null or a.approval_expires_at <= now() then
     raise exception 'token_verlopen' using errcode = 'P0001';
   end if;
-
-  select * into v from public.ads_campaigns
-    where id = p_campaign_id and user_id = p_user_id for update;
-  if not found or v.status <> 'wacht_op_goedkeuring' then
+  if v.status <> 'wacht_op_goedkeuring' then
     raise exception 'status_onjuist' using errcode = 'P0001';
   end if;
 
@@ -111,6 +113,13 @@ declare
   a public.ads_audit_log;
   v public.ads_campaigns;
 begin
+  perform public.ads_assert_killswitch_off(p_user_id);
+
+  -- Lockvolgorde (overal gelijk): killswitch -> campagne -> auditrijen.
+  select * into v from public.ads_campaigns
+    where id = p_campaign_id and user_id = p_user_id for update;
+  if not found then raise exception 'token_ongeldig' using errcode = 'P0001'; end if;
+
   select * into a from public.ads_audit_log
     where approval_token = p_token and ads_campaign_id = p_campaign_id and user_id = p_user_id
       and action = 'goedkeuring_aangevraagd'
@@ -120,10 +129,7 @@ begin
   if a.approval_expires_at is null or a.approval_expires_at <= now() then
     raise exception 'token_verlopen' using errcode = 'P0001';
   end if;
-
-  select * into v from public.ads_campaigns
-    where id = p_campaign_id and user_id = p_user_id for update;
-  if not found or v.status <> 'wacht_op_goedkeuring' then
+  if v.status <> 'wacht_op_goedkeuring' then
     raise exception 'status_onjuist' using errcode = 'P0001';
   end if;
 

@@ -173,3 +173,22 @@ begin
   end if;
   raise notice 'A10 ok: goedkeuring-RPC''s alleen voor service_role';
 end $$;
+
+-- A11: afwijzen tijdens een actieve killswitch wordt geblokkeerd; het token blijft onverbruikt.
+do $$
+begin
+  perform public.ads_request_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f4',
+    '30000000-0000-0000-0000-0000000000a5', now() + interval '15 minutes');
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', true);
+  begin
+    perform public.ads_reject_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f4', '30000000-0000-0000-0000-0000000000a5');
+    raise exception 'A11 mislukt: afwijzen toegelaten met actieve killswitch';
+  exception when others then
+    if sqlerrm not like '%killswitch_actief%' then raise; end if;
+  end;
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', false);
+  if (select approval_token_used_at from public.ads_audit_log where approval_token = '30000000-0000-0000-0000-0000000000a5') is not null then
+    raise exception 'A11 mislukt: token verbruikt door geblokkeerde afwijzing';
+  end if;
+  raise notice 'A11 ok: afwijzen geblokkeerd door killswitch, token onverbruikt';
+end $$;

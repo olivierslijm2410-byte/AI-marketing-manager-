@@ -17,7 +17,7 @@ import {
 } from "../supabase/functions/_shared/killswitch.mjs"
 import { killUiAfterDeactivate } from "../src/lib/killswitchUi.js"
 
-const { metaCodeText, metaRequest, pauseOnMeta, runWithConcurrency } = metaAds
+const { metaCodeText, metaDeleteConfirmed: metaDeleteConfirmedFn, metaRequest, pauseOnMeta, runWithConcurrency } = metaAds
 
 let failures = 0
 let passes = 0
@@ -264,13 +264,20 @@ check("goedkeuring: andere fout is geen killswitch-fout", !isKillswitchBlockMess
 
 // ---------- Ronde 3, scenario 3: database-updates worden gecontroleerd ----------
 {
-  check("db: fout bij update = niet ok", campaignUpdateOk({ error: { message: "x" }, updatedCount: 0, statusAfter: null }) === false)
-  check("db: precies één rij bijgewerkt = ok", campaignUpdateOk({ error: null, updatedCount: 1, statusAfter: "gepauzeerd" }) === true)
-  check("db: geen rij bijgewerkt terwijl de campagne nog pauzeerbaar is = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, statusAfter: "goedgekeurd" }) === false)
-  check("db: geen rij bijgewerkt, campagne in andere status (afgerond) = ok", campaignUpdateOk({ error: null, updatedCount: 0, statusAfter: "afgerond" }) === true)
-  check("db: meer dan één rij = NIET ok", campaignUpdateOk({ error: null, updatedCount: 2, statusAfter: null }) === false)
+  check("db: fout bij update = niet ok", campaignUpdateOk({ error: { message: "x" }, updatedCount: 0, readOk: true, statusAfter: "afgerond" }) === false)
+  check("db: precies één rij bijgewerkt = ok", campaignUpdateOk({ error: null, updatedCount: 1, readOk: false, statusAfter: null }) === true)
+  check("db: 0 rijen + niet-toegestane status = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, readOk: true, statusAfter: "goedgekeurd" }) === false)
+  check("db: 0 rijen + toegestane status 'afgerond' (gelezen) = ok", campaignUpdateOk({ error: null, updatedCount: 0, readOk: true, statusAfter: "afgerond" }) === true)
+  check("db: 0 rijen + mislukte leesactie = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, readOk: false, statusAfter: "afgerond" }) === false)
+  check("db: 0 rijen + ontbrekende rij (geen status) = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, readOk: true, statusAfter: undefined }) === false)
+  check("db: 0 rijen + onbekende status = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, readOk: true, statusAfter: "onbekend" }) === false)
+  check("db: meer dan één rij = NIET ok", campaignUpdateOk({ error: null, updatedCount: 2, readOk: true, statusAfter: null }) === false)
+  check("verwijdering: alleen success:true telt als bevestigd", metaDeleteConfirmedFn({ kind: "ok", body: { success: true } }) === true && metaDeleteConfirmedFn({ kind: "ok", body: {} }) === false && metaDeleteConfirmedFn({ kind: "meta_5xx" }) === false)
   check("db: registerupdate zonder teruggekomen rij = NIET ok", registryWriteOk([]) === false && registryWriteOk(null) === false)
   check("db: registerupdate met één rij = ok", registryWriteOk([{ meta_campaign_id: "M-1" }]) === true)
+  // Een campagne die als toegestane noop telt, claimt geen 'gepauzeerd'.
+  const noop = summarizeKillswitchRun({ results: [{ campaignId: "a", metaId: "M-1", meta: { status: "bevestigd", reden: null }, dbOk: true, lokaal: "ongewijzigd" }] })
+  check("db: toegestane noop is volledig maar niet als gepauzeerd gemeld", noop.volledig === true && noop.paused.length === 0)
   // Voortgang niet opgeslagen: bevestigd op Meta, maar dbOk false -> geen succes gerapporteerd.
   const s = summarizeKillswitchRun({ results: [{ campaignId: "a", metaId: "M-1", meta: { status: "bevestigd", reden: null }, dbOk: false }] })
   check("db: niet opgeslagen voortgang levert GEEN volledig succes", s.volledig === false && s.paused.length === 0)

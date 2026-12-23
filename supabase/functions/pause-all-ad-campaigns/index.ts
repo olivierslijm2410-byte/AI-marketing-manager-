@@ -164,6 +164,7 @@ Deno.serve(async (req) => {
         }
 
         let dbOk = true
+        let lokaal: "gepauzeerd" | "ongewijzigd" | null = null
         if (meta.status === "bevestigd") {
           // Stap 4b: lokale status. Controleer dat de verwachte rij is bijgewerkt, anders geen succes.
           if (target.campaignId) {
@@ -174,17 +175,22 @@ Deno.serve(async (req) => {
               .eq("user_id", user.id)
               .in("status", [...PAUSABLE_STATUSES, "gepauzeerd"])
               .select("id")
+            const updatedCount = (updated ?? []).length
+            let readOk = false
             let statusAfter: string | undefined
-            if (!error && (updated ?? []).length === 0) {
-              const { data: current } = await admin
+            if (!error && updatedCount === 0) {
+              // Nul rijen: de status daarna moet succesvol gelezen zijn; anders geen succes.
+              const { data: current, error: readError } = await admin
                 .from("ads_campaigns")
                 .select("status")
                 .eq("id", target.campaignId)
                 .eq("user_id", user.id)
                 .maybeSingle()
+              readOk = !readError && current !== null && current !== undefined
               statusAfter = current?.status
             }
-            dbOk = campaignUpdateOk({ error, updatedCount: (updated ?? []).length, statusAfter })
+            dbOk = campaignUpdateOk({ error, updatedCount, readOk, statusAfter })
+            lokaal = updatedCount === 1 ? "gepauzeerd" : "ongewijzigd"
             if (!dbOk) console.error("Campagnestatus niet (correct) bijgewerkt na Meta-pauzering")
           }
           // Stap 4c: voortgang in het register. Pas als die is opgeslagen telt de campagne als klaar.
@@ -199,7 +205,7 @@ Deno.serve(async (req) => {
             console.error("Voortgang in register is niet (correct) opgeslagen")
           }
         }
-        return { campaignId: target.campaignId, metaId: target.metaId, meta, dbOk }
+        return { campaignId: target.campaignId, metaId: target.metaId, meta, dbOk, lokaal }
       },
       { deadlineMs: deadline },
     )

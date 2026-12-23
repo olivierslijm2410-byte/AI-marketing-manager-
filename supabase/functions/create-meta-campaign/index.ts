@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
-import { metaCodeText, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
+import { metaCodeText, metaDeleteConfirmed, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 import { creationFailureOutcome } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
@@ -185,8 +185,8 @@ Deno.serve(async (req) => {
     const cleanup = async (objectId: string | null, label: string): Promise<boolean> => {
       if (!objectId) return true
       const res = await metaRequest({ method: "POST", path: `/${encodeURIComponent(objectId)}`, params: { status: "DELETED" }, token })
-      if (res.kind !== "ok") {
-        console.error(`Opruimen van ${label} mislukt; handmatige controle in Meta Ads Manager nodig.`)
+      if (!metaDeleteConfirmed(res)) {
+        console.error(`Opruimen van ${label} niet bevestigd door Meta; handmatige controle in Meta Ads Manager nodig.`)
         return false
       }
       return true

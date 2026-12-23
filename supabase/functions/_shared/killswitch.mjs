@@ -44,15 +44,18 @@ export function orderPauseTargets(rows, userId) {
     .map((r) => ({ metaId: r.meta_campaign_id, campaignId: r.campaign_id ?? null }))
 }
 
-// Controleert een lokale update: het verwachte aantal rijen moet teruggekomen zijn.
-// Zonder fout en zonder rijen is alleen OK als de campagne al in een status staat die niet bijgewerkt hoeft te worden.
-export function campaignUpdateOk({ error, updatedCount, statusAfter }) {
+// Statussen die na een update met nul gewijzigde rijen expliciet mogen. Alles anders (ook onbekend) is geen succes.
+const NOOP_OK_STATUSES = ["voorstel", "afgerond", "mislukt"]
+
+// Controleert een lokale update. Nul gewijzigde rijen is alleen OK als de status daarna succesvol
+// is gelezen (readOk) én in de expliciete lijst staat. Een ontbrekende rij, een onbekende status
+// of een mislukte leesactie is nooit succes.
+export function campaignUpdateOk({ error, updatedCount, readOk, statusAfter }) {
   if (error) return false
   if (updatedCount === 1) return true
-  if (updatedCount === 0) return !PAUSE_STATUSES_LOCAL.includes(statusAfter ?? "")
+  if (updatedCount === 0) return readOk === true && NOOP_OK_STATUSES.includes(statusAfter)
   return false
 }
-const PAUSE_STATUSES_LOCAL = ["wacht_op_goedkeuring", "goedgekeurd", "actief", "gepauzeerd"]
 
 // Controleert een registerupdate (voortgang en poging): precies één rij moet zijn bijgewerkt.
 export function registryWriteOk(rows) {
@@ -89,7 +92,8 @@ export function summarizeKillswitchRun({ results, unresolved = /** @type {any[]}
     const confirmed = r.meta?.status === "bevestigd"
     if (confirmed) confirmedMetaIds.push(r.metaId)
     if (confirmed && r.dbOk) {
-      if (r.campaignId) paused.push(r.campaignId)
+      // Alleen campagnes die lokaal echt zijn gepauzeerd, tellen als 'gepauzeerd'.
+      if (r.campaignId && r.lokaal !== "ongewijzigd") paused.push(r.campaignId)
       continue
     }
     missing.push({

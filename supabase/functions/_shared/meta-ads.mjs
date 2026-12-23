@@ -111,3 +111,8 @@ export async function runWithConcurrency(items, limit, worker, { deadlineMs = In
   await Promise.all(lanes)
   return results
 }
+
+// Een HTTP 200 is niet genoeg voor een verwijdering: Meta moet expliciet { success: true } teruggeven.
+export function metaDeleteConfirmed(res) {
+  return res?.kind === "ok" && res.body?.success === true
+}

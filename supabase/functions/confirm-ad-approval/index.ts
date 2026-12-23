@@ -1,6 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
-import { isKillswitchBlockMessage } from "../_shared/killswitch.mjs"
+import { validateBudgets } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,26 +18,8 @@ interface ConfirmAdApprovalRequest {
     lifetime_budget: number
     daily_budget: number
     targeting_json: unknown
+    website_url: string | null
   }
-}
-
-interface AdsCampaignRow {
-  id: string
-  user_id: string
-  status: string
-  name: string
-  objective: string | null
-  lifetime_budget: number
-  daily_budget: number
-  targeting_json: unknown
-}
-
-interface AuditLogRow {
-  id: string
-  user_id: string
-  ads_campaign_id: string
-  approval_token_used_at: string | null
-  approval_expires_at: string | null
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -47,25 +29,24 @@ function jsonResponse(body: unknown, status: number): Response {
   })
 }
 
-// Canonieke vergelijking: sorteert object-keys, zodat key-volgorde in jsonb geen valse mismatch geeft.
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
-  if (value && typeof value === "object") {
-    const obj = value as Record<string, unknown>
-    const keys = Object.keys(obj).sort()
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`
+// Vertaalt een fout uit de goedkeurings-RPC naar een HTTP-antwoord.
+function rpcErrorResponse(message: string | undefined): Response {
+  const m = message ?? ""
+  if (m.includes("killswitch_actief") || m.includes("killswitch_ontbreekt")) {
+    return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit en vraag daarna opnieuw goedkeuring aan." }, 423)
   }
-  return JSON.stringify(value)
-}
-
-function buildProposedValueSnapshot(campaign: AdsCampaignRow) {
-  return {
-    name: campaign.name,
-    objective: campaign.objective,
-    lifetime_budget: campaign.lifetime_budget,
-    daily_budget: campaign.daily_budget,
-    targeting_json: campaign.targeting_json,
+  if (m.includes("token_ongeldig")) return jsonResponse({ error: "Ongeldig goedkeuringstoken." }, 403)
+  if (m.includes("token_gebruikt")) return jsonResponse({ error: "Dit goedkeuringstoken is al gebruikt." }, 409)
+  if (m.includes("token_verlopen")) {
+    return jsonResponse({ error: "Dit goedkeuringstoken is verlopen. Vraag een nieuwe goedkeuring aan." }, 410)
   }
+  if (m.includes("voorstel_gewijzigd")) {
+    return jsonResponse({ error: "De aangeboden waarden komen niet overeen met het huidige voorstel. Vraag een nieuwe goedkeuring aan." }, 409)
+  }
+  if (m.includes("status_onjuist")) {
+    return jsonResponse({ error: "Campagne staat niet (meer) in afwachting van goedkeuring." }, 409)
+  }
+  return jsonResponse({ error: "Kon de beslissing niet vastleggen. Probeer opnieuw." }, 500)
 }
 
 Deno.serve(async (req) => {
@@ -86,12 +67,10 @@ Deno.serve(async (req) => {
     const supabaseAuthClient = createClient(supabaseUrl, supabaseAnonKey, {
       global: { headers: { Authorization: authHeader } },
     })
-
     const {
       data: { user },
       error: userError,
     } = await supabaseAuthClient.auth.getUser()
-
     if (userError || !user) {
       return jsonResponse({ error: "Geen geldige sessie. Log opnieuw in." }, 401)
     }
@@ -107,130 +86,38 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "decision moet 'goedkeuren' of 'afwijzen' zijn." }, 400)
     }
 
-    // Stap 1: token ophalen (alleen lezen).
-    const { data: auditRow, error: auditFetchError } = await admin
-      .from("ads_audit_log")
-      .select("id, user_id, ads_campaign_id, approval_token_used_at, approval_expires_at")
-      .eq("approval_token", approval_token)
-      .eq("ads_campaign_id", campaign_id)
-      .maybeSingle<AuditLogRow>()
-
-    if (auditFetchError) return jsonResponse({ error: "Kon goedkeuringsaanvraag niet ophalen." }, 500)
-    if (!auditRow || auditRow.user_id !== user.id) return jsonResponse({ error: "Ongeldig goedkeuringstoken." }, 403)
-    if (auditRow.approval_token_used_at !== null) return jsonResponse({ error: "Dit goedkeuringstoken is al gebruikt." }, 409)
-    if (!auditRow.approval_expires_at || new Date(auditRow.approval_expires_at).getTime() < Date.now()) {
-      return jsonResponse({ error: "Dit goedkeuringstoken is verlopen. Vraag een nieuwe goedkeuring aan." }, 410)
-    }
-
-    // Stap 2: campagne moet nog in afwachting zijn.
-    const { data: campaign, error: campaignError } = await admin
-      .from("ads_campaigns")
-      .select("id, user_id, status, name, objective, lifetime_budget, daily_budget, targeting_json")
-      .eq("id", campaign_id)
-      .eq("user_id", user.id)
-      .maybeSingle<AdsCampaignRow>()
-
-    if (campaignError) return jsonResponse({ error: "Kon campagne niet ophalen." }, 500)
-    if (!campaign) return jsonResponse({ error: "Campagne niet gevonden." }, 404)
-    if (campaign.status !== "wacht_op_goedkeuring") {
-      return jsonResponse({ error: "Campagne staat niet (meer) in afwachting van goedkeuring." }, 400)
-    }
-
-    const snapshot = buildProposedValueSnapshot(campaign)
-
-    if (decision === "goedkeuren") {
-      if (!approved_value || canonicalJson(approved_value) !== canonicalJson(snapshot)) {
-        await admin.from("ads_audit_log").insert({
-          user_id: user.id,
-          approved_by_user_id: user.id,
-          ads_campaign_id: campaign.id,
-          action: "mislukt",
-          proposed_value: snapshot,
-          approved_value: approved_value ?? null,
-          result: "blocked",
-        })
-        return jsonResponse({ error: "De aangeboden waarden komen niet overeen met het huidige voorstel. Vraag een nieuwe goedkeuring aan." }, 409)
-      }
-      if (approved_value.daily_budget > approved_value.lifetime_budget) {
-        return jsonResponse({ error: "daily_budget mag niet hoger zijn dan lifetime_budget." }, 400)
-      }
-    }
-
-    // Stap 3: token ATOMISCH verbruiken. Geen rij bijgewerkt = al gebruikt door een gelijktijdig verzoek.
-    const usedAt = new Date().toISOString()
-    const { data: claimed, error: claimError } = await admin
-      .from("ads_audit_log")
-      .update({ approval_token_used_at: usedAt })
-      .eq("id", auditRow.id)
-      .is("approval_token_used_at", null)
-      .select("id")
-    if (claimError || !claimed || claimed.length !== 1) {
-      return jsonResponse({ error: "Dit goedkeuringstoken is al gebruikt." }, 409)
-    }
-
     if (decision === "afwijzen") {
-      const { data: rejected, error: rejectError } = await admin
-        .from("ads_campaigns")
-        .update({ status: "voorstel", updated_at: new Date().toISOString() })
-        .eq("id", campaign.id)
-        .eq("user_id", user.id)
-        .eq("status", "wacht_op_goedkeuring")
-        .select("id")
-      if (rejectError || !rejected || rejected.length !== 1) {
-        return jsonResponse({ error: "Kon de afwijzing niet vastleggen. Probeer opnieuw." }, 500)
-      }
-      try {
-        await admin.from("ads_audit_log").insert({
-          user_id: user.id,
-          approved_by_user_id: user.id,
-          ads_campaign_id: campaign.id,
-          action: "afgewezen",
-          old_value: snapshot,
-          result: "success",
-        })
-      } catch {
-        console.error("Auditregel voor afwijzing kon niet worden weggeschreven")
-      }
-      return jsonResponse({ campaign_id: campaign.id, status: "afgewezen" }, 200)
-    }
-
-    // Stap 4: activatie via RPC. Vlagcontrole en statuswijziging in één transactie.
-    const { error: activateError } = await admin.rpc("ads_claim_activation", {
-      p_user_id: user.id,
-      p_campaign_id: campaign.id,
-      p_from_status: "wacht_op_goedkeuring",
-      p_to_status: "goedgekeurd",
-    })
-    if (activateError) {
-      // De activatie is niet gebeurd (de RPC is atomair), dus het token geven we weer vrij.
-      // Zo blijft de flow niet vastlopen: na het opheffen van de noodstop kan de gebruiker binnen de geldigheid opnieuw bevestigen.
-      const { error: releaseError } = await admin
-        .from("ads_audit_log")
-        .update({ approval_token_used_at: null })
-        .eq("id", auditRow.id)
-        .eq("approval_token_used_at", usedAt)
-      if (releaseError) console.error("Goedkeuringstoken kon niet worden vrijgegeven")
-
-      if (isKillswitchBlockMessage(activateError.message)) {
-        return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit en vraag daarna opnieuw goedkeuring aan." }, 423)
-      }
-      return jsonResponse({ error: "Campagne kon niet worden goedgekeurd. Vraag een nieuwe goedkeuring aan." }, 409)
-    }
-
-    try {
-      await admin.from("ads_audit_log").insert({
-        user_id: user.id,
-        approved_by_user_id: user.id,
-        ads_campaign_id: campaign.id,
-        action: "goedgekeurd",
-        approved_value: snapshot,
-        result: "success",
+      const { error } = await admin.rpc("ads_reject_approval", {
+        p_user_id: user.id,
+        p_campaign_id: campaign_id,
+        p_token: approval_token,
       })
-    } catch {
-      console.error("Auditregel voor goedkeuring kon niet worden weggeschreven")
+      if (error) return rpcErrorResponse(error.message)
+      return jsonResponse({ campaign_id, status: "afgewezen" }, 200)
     }
 
-    return jsonResponse({ campaign_id: campaign.id, status: "goedgekeurd" }, 200)
+    // Goedkeuren: de RPC controleert in één transactie het token (eigenaar, niet gebruikt, niet verlopen),
+    // de exacte voorstelversie waarvoor het token is uitgegeven, de statusovergang en de auditregel.
+    if (!approved_value || typeof approved_value !== "object") {
+      return jsonResponse({ error: "approved_value is verplicht bij goedkeuren." }, 400)
+    }
+    try {
+      validateBudgets({ lifetime: approved_value.lifetime_budget, daily: approved_value.daily_budget })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ""
+      if (msg === "dagbudget_hoger_dan_lifetime") return jsonResponse({ error: "daily_budget mag niet hoger zijn dan lifetime_budget." }, 400)
+      return jsonResponse({ error: "Budgetten moeten positieve bedragen zijn met maximaal 2 decimalen." }, 400)
+    }
+
+    const { error } = await admin.rpc("ads_approve_campaign", {
+      p_user_id: user.id,
+      p_campaign_id: campaign_id,
+      p_token: approval_token,
+      p_approved: approved_value,
+    })
+    if (error) return rpcErrorResponse(error.message)
+
+    return jsonResponse({ campaign_id, status: "goedgekeurd" }, 200)
   } catch {
     console.error("confirm-ad-approval: onverwachte fout")
     return jsonResponse({ error: "Onverwachte fout." }, 500)

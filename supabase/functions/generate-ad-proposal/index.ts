@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { parseWebsiteUrl } from "../_shared/ad-proposal-settings.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -44,6 +45,9 @@ interface GenerateAdProposalRequest {
   post_id: string
   max_lifetime_budget: number
   max_daily_budget: number
+  objective?: "bereik" | "verkeer" | null
+  name?: string | null
+  website_url?: string | null
 }
 
 interface AdProposal {
@@ -145,6 +149,7 @@ function buildUserMessage(params: {
   post: PostRow
   maxLifetimeBudget: number
   maxDailyBudget: number
+  objective?: "bereik" | "verkeer" | null
   retryNote?: string
 }): string {
   const parts: string[] = []
@@ -165,6 +170,9 @@ function buildUserMessage(params: {
   parts.push(`Maximum lifetime-budget (EUR): ${params.maxLifetimeBudget}`)
   parts.push(`Maximum dagbudget (EUR): ${params.maxDailyBudget}`)
   parts.push("Je voorgestelde budgetten mogen deze maxima niet overschrijden.")
+  if (params.objective) {
+    parts.push(`De gebruiker kiest campagnedoel ${params.objective}. Stem het voorstel hierop af.`)
+  }
 
   if (params.retryNote) {
     parts.push("")
@@ -263,7 +271,25 @@ Deno.serve(async (req) => {
       post_id,
       max_lifetime_budget,
       max_daily_budget,
+      objective,
+      name,
+      website_url,
     }: GenerateAdProposalRequest = await req.json()
+
+    if (objective != null && !["bereik", "verkeer"].includes(objective)) {
+      return jsonResponse({ error: "Ongeldig campagnedoel." }, 400)
+    }
+    if (name != null && (typeof name !== "string" || name.trim().length > 120 || !name.trim())) {
+      return jsonResponse({ error: "Ongeldige campagnenaam." }, 400)
+    }
+
+    let websiteUrl: string | null
+    try {
+      websiteUrl = parseWebsiteUrl(website_url)
+    } catch {
+      return jsonResponse({ error: "Vul een geldige HTTPS-website-URL in." }, 400)
+    }
+    if (objective === "verkeer" && !websiteUrl) return jsonResponse({ error: "Voor Verkeer is een website-URL vereist." }, 400)
 
     if (!channel_id || !post_id) {
       return jsonResponse({ error: "channel_id en post_id zijn verplicht." }, 400)
@@ -333,8 +359,9 @@ Deno.serve(async (req) => {
         post,
         maxLifetimeBudget: max_lifetime_budget,
         maxDailyBudget: max_daily_budget,
+        objective,
         retryNote,
-      })
+      }) + (!websiteUrl ? "\nEr is geen website-URL beschikbaar. Kies bereik als het doel niet expliciet is ingesteld." : "")
 
       let rawText: string
       try {
@@ -357,6 +384,11 @@ Deno.serve(async (req) => {
         continue
       }
 
+      // De expliciete gebruikerskeuze heeft voorrang op het AI-voorstel.
+      if (proposal && typeof proposal === "object" && !Array.isArray(proposal)) {
+        if (objective) proposal.objective = objective
+        if (name) proposal.name = name.trim()
+      }
       const validationError = validateProposal(proposal, max_lifetime_budget, max_daily_budget)
       if (validationError) {
         lastFailureReason = validationError
@@ -379,6 +411,10 @@ Deno.serve(async (req) => {
       )
     }
 
+    if (approvedProposal.objective === "verkeer" && !websiteUrl) {
+      return jsonResponse({ error: "Voor Verkeer is een website-URL vereist. Genereer opnieuw met een URL of kies Bereik." }, 400)
+    }
+
     // Killswitch-vlag initialiseren (inactief). Zonder rij blokkeren alle activaties (fail-closed),
     // dus deze rij moet bestaan voordat een campagne ooit geactiveerd kan worden.
     const { error: flagInitError } = await supabaseAdmin
@@ -398,6 +434,7 @@ Deno.serve(async (req) => {
         platform: "meta",
         name: approvedProposal.name,
         objective: approvedProposal.objective,
+        website_url: websiteUrl,
         status: "voorstel",
         lifetime_budget: approvedProposal.lifetime_budget,
         daily_budget: approvedProposal.daily_budget,

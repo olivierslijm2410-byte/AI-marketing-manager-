@@ -3,6 +3,7 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
 import { metaCodeText, metaDeleteConfirmed, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 import { creationFailureOutcome } from "../_shared/killswitch.mjs"
+import { buildAdsetTargeting, parseTargeting, resolveTargeting, validateBudgets, verifyAdsetTargeting, verifySpendCap } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,11 +18,13 @@ interface AdsCampaignRow {
   post_id: string | null
   name: string
   objective: string | null
+  website_url: string | null
   status: string
   lifetime_budget: number
   daily_budget: number
   currency: string
   meta_campaign_id: string | null
+  targeting_json: unknown
 }
 
 interface ChannelRow {
@@ -113,7 +116,7 @@ Deno.serve(async (req) => {
 
     const { data: campaign, error: campaignError } = await admin
       .from("ads_campaigns")
-      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id")
+      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id, website_url, targeting_json")
       .eq("id", campaign_id)
       .eq("user_id", user.id)
       .maybeSingle<AdsCampaignRow>()
@@ -125,6 +128,18 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Alleen een goedgekeurde campagne kan naar Meta worden gestuurd." }, 400)
     }
     if (!campaign.post_id) return jsonResponse({ error: "Campagne heeft geen gekoppelde post." }, 400)
+
+    // Budget vóór elke Meta-aanroep: positieve gehele centen, en het dagbudget niet hoger dan het lifetime-budget.
+    let lifetimeCents: number
+    let dailyCents: number
+    try {
+      ;({ lifetimeCents, dailyCents } = validateBudgets({ lifetime: campaign.lifetime_budget, daily: campaign.daily_budget }))
+    } catch (err) {
+      if (err instanceof Error && err.message === "dagbudget_hoger_dan_lifetime") {
+        return jsonResponse({ error: "Het dagbudget mag niet hoger zijn dan het lifetime-budget." }, 400)
+      }
+      return jsonResponse({ error: "Budgetten moeten positieve bedragen zijn met maximaal 2 decimalen." }, 400)
+    }
 
     const { data: channel, error: channelError } = await admin
       .from("channels")
@@ -150,9 +165,32 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "De gekoppelde post is niet (meer) gepubliceerd op Instagram." }, 400)
     }
 
-    const ctaLink = channel.website_url ?? `https://www.facebook.com/${channel.facebook_page_id}`
-    if (campaign.objective === "verkeer" && !channel.website_url) {
+    const ctaLink = campaign.website_url ?? channel.website_url ?? `https://www.facebook.com/${channel.facebook_page_id}`
+    if (campaign.objective === "verkeer" && !campaign.website_url && !channel.website_url) {
       return jsonResponse({ error: "Voor een 'verkeer'-campagne is een website-URL vereist." }, 400)
+    }
+
+    // Doelgroep vertalen naar Meta-targeting VÓÓR er iets op Meta wordt aangemaakt. Lukt dat niet exact,
+    // dan wordt er niets aangemaakt en stoppen we (fail-closed): nooit een andere of lege doelgroep.
+    let parsedTargeting: ReturnType<typeof parseTargeting>
+    let expectedTargeting: ReturnType<typeof buildAdsetTargeting>
+    try {
+      parsedTargeting = parseTargeting(campaign.targeting_json)
+      const resolved = await resolveTargeting(parsedTargeting, async (type: string, q: string) => {
+        const params: Record<string, string> = type === "adgeolocation"
+          ? { type, q, location_types: JSON.stringify(["city"]) }
+          : { type, q }
+        const res = await metaRequest({ method: "GET", path: "/search", params, token })
+        if (res.kind !== "ok" || !Array.isArray(res.body?.data)) throw new Error("meta_zoeken_mislukt")
+        return res.body.data
+      })
+      expectedTargeting = buildAdsetTargeting(parsedTargeting, resolved)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ""
+      if (msg === "ongeldige_targeting") return jsonResponse({ error: "De doelgroep van deze campagne is ongeldig." }, 400)
+      if (msg === "locatie_onbekend") return jsonResponse({ error: "De locatie is bij Meta niet gevonden (alleen plaatsen in Nederland). Pas de locatie aan." }, 400)
+      if (msg === "interesse_onbekend") return jsonResponse({ error: "Een interesse is bij Meta niet gevonden. Pas de interesses aan." }, 400)
+      return jsonResponse({ error: "De doelgroep kon niet worden opgezocht bij Meta. Probeer het opnieuw." }, 502)
     }
 
     // Stap 1: ATOMISCHE CLAIM. Alleen één aanroep krijgt hem; de vlag wordt in dezelfde transactie gecontroleerd.
@@ -192,6 +230,96 @@ Deno.serve(async (req) => {
       return true
     }
 
+    // Opruimen in volgorde. Geeft per object de uitkomst terug: alleen `bevestigd: true` als Meta de verwijdering
+    // van dit ID expliciet bevestigt (success:true). Elk object wordt los beoordeeld.
+    const ruimOp = async (objecten: { id: string | null; label: string }[]): Promise<{ id: string; label: string; bevestigd: boolean }[]> => {
+      const uitkomsten: { id: string; label: string; bevestigd: boolean }[] = []
+      for (const o of objecten) {
+        if (!o.id) continue
+        uitkomsten.push({ id: o.id, label: o.label, bevestigd: await cleanup(o.id, o.label) })
+      }
+      return uitkomsten
+    }
+
+    // Mislukking afhandelen. De campagne is pas verwijderd als Meta dat voor DIT campagne-ID bevestigt, en de
+    // verwijderuitkomst is in het register vastgelegd. Onderdelen worden apart gerapporteerd. Elke onzekerheid of
+    // registerfout geeft handmatige controle; het register blijft dan staan, zodat de noodstop het ziet.
+    const mislukt = async (
+      reden: string,
+      opruimen: { id: string | null; label: string }[],
+      publiekeFout: string,
+      bewaarMetaId: string | null,
+    ) => {
+      // Duurzame markering VÓÓR de eerste externe delete. Lukt die niet (of is er geen registerrij), dan wordt er
+      // niets bij Meta verwijderd: de campagne blijft in het register en de noodstop pakt haar aan.
+      const heeftOnderdelen = opruimen.some((o) => o.id)
+      let gestartOk = true
+      if (bewaarMetaId && heeftOnderdelen) {
+        const { data: gestart, error: gestartError } = await admin
+          .from("ads_meta_objecten")
+          .update({ verwijdering_gestart_at: new Date().toISOString() })
+          .eq("meta_campaign_id", bewaarMetaId)
+          .eq("user_id", user.id)
+          .is("verwijderd_bevestigd_at", null)
+          .select("meta_campaign_id")
+        gestartOk = !gestartError && (gestart ?? []).length === 1
+        if (!gestartOk) console.error("Verwijdering-markering kon niet worden vastgelegd; Meta niet aangeroepen")
+      }
+      const uitkomsten = gestartOk
+        ? await ruimOp(opruimen)
+        : opruimen.filter((o) => o.id).map((o) => ({ id: o.id as string, label: o.label, bevestigd: false }))
+      const campagneUitkomst = bewaarMetaId ? uitkomsten.find((u) => u.id === bewaarMetaId) : undefined
+      const campagneVerwijderd = campagneUitkomst?.bevestigd === true
+      const nietBevestigd = uitkomsten.filter((u) => !u.bevestigd)
+
+      // Verwijderuitkomst vastleggen in het register (alleen als de campagne bij het register hoort).
+      let registerOk = true
+      if (bewaarMetaId) {
+        const { error: recordError } = await admin.rpc("ads_record_meta_deletion", {
+          p_user_id: user.id,
+          p_meta_campaign_id: bewaarMetaId,
+          p_bevestigd: campagneVerwijderd,
+          p_uitkomsten: uitkomsten,
+        })
+        registerOk = !recordError
+        if (recordError) console.error("Verwijderuitkomst kon niet in het register worden vastgelegd.")
+      }
+
+      if (registerOk && campagneVerwijderd && nietBevestigd.length === 0) {
+        await markFailed(reden)
+        return jsonResponse({ error: `${publiekeFout} De objecten op Meta zijn teruggedraaid (Meta heeft het verwijderen bevestigd).` }, 502)
+      }
+
+      // Handmatige controle: sla de open ID's op, zodat de noodstop en de gebruiker ze zien.
+      const open = nietBevestigd.map((u) => `${u.label} (${u.id})`).join(", ")
+      const detail = `handmatige_controle_nodig (${reden}; niet bevestigd verwijderd: ${open || "geen"}${registerOk ? "" : "; registerfout"}${gestartOk ? "" : "; verwijdering_niet_gestart"})`
+      await admin
+        .from("ads_campaigns")
+        .update({
+          status: "mislukt",
+          meta_error: "handmatige_controle_nodig",
+          ...(bewaarMetaId ? { meta_campaign_id: bewaarMetaId } : {}),
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", campaign.id)
+        .eq("user_id", user.id)
+      await admin.from("ads_audit_log").insert({
+        user_id: user.id,
+        ads_campaign_id: campaign.id,
+        action: "mislukt",
+        result: "failed",
+        meta_error: detail,
+      })
+      const bericht = !gestartOk
+        ? "De verwijdering kon niet worden gestart (registerfout); er is niets bij Meta verwijderd."
+        : !registerOk
+        ? "De verwijdering kon niet worden vastgelegd in de database."
+        : campagneVerwijderd
+          ? `De campagne is verwijderd bevestigd, maar niet alle onderdelen. Niet bevestigd: ${open}.`
+          : `Het verwijderen op Meta is NIET bevestigd voor: ${open || "de campagne"}.`
+      return jsonResponse({ error: `${publiekeFout} ${bericht} Handmatige controle in Meta Ads Manager is nodig.` }, 500)
+    }
+
     // Stap 2: campagne op Meta, PAUSED. De naam is door de gebruiker in te vullen en bewijst niets over eigendom;
     // eigendom wordt vastgelegd in het server-side register (ads_meta_objecten) in stap 2a.
     const { campaignObjective, optimizationGoal } = mapObjectiveToMeta(campaign.objective)
@@ -204,6 +332,8 @@ Deno.serve(async (req) => {
         status: "PAUSED",
         special_ad_categories: [],
         is_adset_budget_sharing_enabled: "false",
+        // Externe budgetbegrenzing: Meta stopt met uitgeven zodra het lifetime-budget (in centen) is bereikt.
+        spend_cap: lifetimeCents,
       }),
       token,
     })
@@ -226,9 +356,24 @@ Deno.serve(async (req) => {
     }
     if (!registered) {
       console.error("Meta-campagne aangemaakt, maar eigendom kon niet worden vastgelegd; verwijderen bij Meta wordt geprobeerd.")
-      const cleanedUp = await cleanup(metaCampaignId, "campagne (niet geregistreerd)")
+      // Duurzame markering op de campagne VÓÓR het verwijderen: de noodstop ziet dan een open geval (handmatige controle).
+      const { data: gemarkeerd, error: markeerError } = await admin
+        .from("ads_campaigns")
+        .update({ meta_campaign_id: metaCampaignId, meta_error: "handmatige_controle_nodig", updated_at: new Date().toISOString() })
+        .eq("id", campaign.id)
+        .eq("user_id", user.id)
+        .select("id")
+      const markeringOk = !markeerError && (gemarkeerd ?? []).length === 1
+      const cleanedUp = markeringOk ? await cleanup(metaCampaignId, "campagne (niet geregistreerd)") : false
       const outcome = creationFailureOutcome({ cleanedUp })
       if (outcome.status === "teruggedraaid") {
+        // Meta heeft de campagne bevestigd verwijderd: het tijdelijke markerings-ID hoort niet op de campagne te blijven.
+        const { error: clearError } = await admin
+          .from("ads_campaigns")
+          .update({ meta_campaign_id: null })
+          .eq("id", campaign.id)
+          .eq("user_id", user.id)
+        if (clearError) console.error("Meta-ID van teruggedraaide campagne kon niet worden leeggemaakt")
         await markFailed(outcome.metaError)
         return jsonResponse({ error: "Campagne kon niet veilig worden vastgelegd en is teruggedraaid. Probeer opnieuw." }, 500)
       }
@@ -255,6 +400,17 @@ Deno.serve(async (req) => {
       )
     }
 
+    // Controle vóór live gebruik: de spend_cap moet op Meta exact staan. Anders gaat er geen advertentieset aan.
+    const capRes = await metaRequest({ method: "GET", path: `/${metaCampaignId}`, params: { fields: "spend_cap" }, token })
+    if (capRes.kind !== "ok" || !verifySpendCap(capRes.body?.spend_cap, lifetimeCents)) {
+      return mislukt(
+        `spend_cap_onbevestigd (${capRes.kind})`,
+        [{ id: metaCampaignId, label: "campagne (spend_cap onbevestigd)" }],
+        "De budgetbegrenzing kon niet op Meta worden bevestigd.",
+        metaCampaignId,
+      )
+    }
+
     // Stap 2b: Meta-ID DIRECT opslaan. Zo blijft een latere fout herstelbaar via de noodstop.
     const { data: stored, error: storeError } = await admin
       .from("ads_campaigns")
@@ -274,11 +430,11 @@ Deno.serve(async (req) => {
       params: formParams({
         name: `${campaign.name} - advertentieset`,
         campaign_id: metaCampaignId,
-        daily_budget: Math.round(campaign.daily_budget * 100),
+        daily_budget: dailyCents,
         billing_event: "IMPRESSIONS",
         optimization_goal: optimizationGoal,
         bid_strategy: "LOWEST_COST_WITHOUT_CAP",
-        targeting: { geo_locations: { countries: ["NL"] }, age_min: 18, age_max: 65 },
+        targeting: expectedTargeting,
         status: "PAUSED",
         dsa_beneficiary: "OS Digital Commerce",
         dsa_payor: "OS Digital Commerce",
@@ -286,11 +442,29 @@ Deno.serve(async (req) => {
       token,
     })
     if (adSetRes.kind !== "ok" || !adSetRes.body?.id) {
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(adSetRes.kind === "meta_fout" ? metaCodeText(adSetRes.body) : `advertentieset_onbekend (${adSetRes.kind})`)
-      return jsonResponse({ error: "Meta-advertentieset aanmaken mislukt." }, 502)
+      return mislukt(
+        adSetRes.kind === "meta_fout" ? metaCodeText(adSetRes.body) : `advertentieset_onbekend (${adSetRes.kind})`,
+        [{ id: metaCampaignId, label: "campagne" }],
+        "Meta-advertentieset aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
     const adSetId = String(adSetRes.body.id)
+
+    // Controle: de teruggelezen doelgroep op Meta moet overeenkomen met wat we hebben aangevraagd.
+    const setRes = await metaRequest({ method: "GET", path: `/${adSetId}`, params: { fields: "targeting" }, token })
+    const afwijkingen = setRes.kind === "ok" ? verifyAdsetTargeting(setRes.body?.targeting, expectedTargeting) : ["meta_leesfout"]
+    if (afwijkingen.length > 0) {
+      return mislukt(
+        `targeting_onbevestigd (${afwijkingen.join(",")})`,
+        [
+          { id: adSetId, label: "advertentieset (targeting onbevestigd)" },
+          { id: metaCampaignId, label: "campagne (targeting onbevestigd)" },
+        ],
+        "De doelgroep kon niet worden bevestigd op Meta.",
+        metaCampaignId,
+      )
+    }
 
     // Stap 4: creative.
     const creativeRes = await metaRequest({
@@ -308,10 +482,15 @@ Deno.serve(async (req) => {
       token,
     })
     if (creativeRes.kind !== "ok" || !creativeRes.body?.id) {
-      await cleanup(adSetId, "advertentieset")
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(creativeRes.kind === "meta_fout" ? metaCodeText(creativeRes.body) : `creative_onbekend (${creativeRes.kind})`)
-      return jsonResponse({ error: "Meta-creative aanmaken mislukt." }, 502)
+      return mislukt(
+        creativeRes.kind === "meta_fout" ? metaCodeText(creativeRes.body) : `creative_onbekend (${creativeRes.kind})`,
+        [
+          { id: adSetId, label: "advertentieset" },
+          { id: metaCampaignId, label: "campagne" },
+        ],
+        "Meta-creative aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
     const creativeId = String(creativeRes.body.id)
 
@@ -328,11 +507,16 @@ Deno.serve(async (req) => {
       token,
     })
     if (adRes.kind !== "ok") {
-      await cleanup(creativeId, "creative")
-      await cleanup(adSetId, "advertentieset")
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(adRes.kind === "meta_fout" ? metaCodeText(adRes.body) : `advertentie_onbekend (${adRes.kind})`)
-      return jsonResponse({ error: "Meta-advertentie aanmaken mislukt." }, 502)
+      return mislukt(
+        adRes.kind === "meta_fout" ? metaCodeText(adRes.body) : `advertentie_onbekend (${adRes.kind})`,
+        [
+          { id: creativeId, label: "creative" },
+          { id: adSetId, label: "advertentieset" },
+          { id: metaCampaignId, label: "campagne" },
+        ],
+        "Meta-advertentie aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
 
     // Stap 6: als de noodstop tijdens het aanmaken is ingeschakeld, pauzeren we de nieuwe campagne

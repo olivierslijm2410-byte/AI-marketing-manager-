@@ -44,6 +44,37 @@ export function orderPauseTargets(rows, userId) {
     .map((r) => ({ metaId: r.meta_campaign_id, campaignId: r.campaign_id ?? null }))
 }
 
+// Verdeelt de registerrijen van één gebruiker in drie groepen:
+// - doelen: nog niet bevestigd verwijderd -> pauzeren;
+// - verwijderdOk: Meta heeft de campagne én alle onderdelen bevestigd verwijderd -> overslaan, geen PAUSED-aanroep;
+// - handmatig: campagne verwijderd maar een onderdeel niet, of de uitkomsten ontbreken -> handmatige controle.
+// Fail-closed: een verwijderde rij zonder vastgelegde uitkomsten telt als handmatige controle.
+export function splitRegistryRows(rows, userId) {
+  const doelen = []
+  const verwijderdOk = []
+  const handmatig = []
+  for (const r of rows ?? []) {
+    if (!r || r.user_id !== userId || typeof r.meta_campaign_id !== "string" || r.meta_campaign_id.length === 0) continue
+    if (!r.verwijderd_bevestigd_at) {
+      doelen.push(r)
+      continue
+    }
+    const uitkomsten = Array.isArray(r.verwijder_uitkomsten) ? r.verwijder_uitkomsten : []
+    const niet = uitkomsten.filter((u) => u?.bevestigd !== true)
+    if (uitkomsten.length > 0 && niet.length === 0) {
+      verwijderdOk.push(r)
+    } else {
+      handmatig.push({
+        campaignId: r.campaign_id ?? null,
+        metaId: r.meta_campaign_id,
+        reden: "handmatige_controle_nodig",
+        objecten: niet.length > 0 ? niet.map((u) => String(u?.id ?? "onbekend")) : ["onbekend"],
+      })
+    }
+  }
+  return { doelen, verwijderdOk, handmatig }
+}
+
 // Statussen die na een update met nul gewijzigde rijen expliciet mogen. Alles anders (ook onbekend) is geen succes.
 const NOOP_OK_STATUSES = ["voorstel", "afgerond", "mislukt"]
 
@@ -89,6 +120,8 @@ export function summarizeKillswitchRun({ results, unresolved = /** @type {any[]}
   const missing = []
 
   for (const r of results) {
+    // Al bevestigd verwijderd door Meta (en geen onderdelen open): geen PAUSED-aanroep, telt niet als onopgelost.
+    if (r.meta?.status === "verwijderd") continue
     const confirmed = r.meta?.status === "bevestigd"
     if (confirmed) confirmedMetaIds.push(r.metaId)
     if (confirmed && r.dbOk) {
@@ -101,11 +134,12 @@ export function summarizeKillswitchRun({ results, unresolved = /** @type {any[]}
       meta_campaign_id: r.metaId,
       status: confirmed ? "bevestigd" : (r.meta?.status ?? "onbekend"),
       reden: confirmed ? "db_bijwerken_mislukt" : (r.meta?.reden ?? "geen_resultaat"),
+      ...(r.meta?.objecten ? { objecten: r.meta.objecten } : {}),
     })
   }
 
   for (const u of unresolved) {
-    missing.push({ campaign_id: u.campaignId ?? null, meta_campaign_id: null, status: "onbekend", reden: u.reden })
+    missing.push({ campaign_id: u.campaignId ?? null, meta_campaign_id: u.metaId ?? null, status: "onbekend", reden: u.reden, objecten: u.objecten ?? undefined })
   }
   missing.push(...extraMissing)
 
@@ -121,6 +155,8 @@ export function buildKillswitchAuditRows({ userId, results, unresolved = /** @ty
   const rows = []
 
   for (const r of results) {
+    // Eerder bevestigd verwijderd: de verwijdering is al gelogd door de aanmaakfunctie; hier geen nieuwe regel.
+    if (r.meta?.status === "verwijderd") continue
     const success = r.meta?.status === "bevestigd" && r.dbOk
     rows.push({
       user_id: userId,

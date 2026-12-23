@@ -29,8 +29,8 @@ echo "== Supabase-stubs"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-test-setup.sql"
 
 MIGRATIONS=(
-  "$ROOT/supabase/migrations/20260801110000_create_ads_tables.sql"
-  "$ROOT/supabase/migrations/20260801120000_ads_killswitch.sql"
+  "$ROOT/supabase/migrations/20261222090000_create_ads_tables.sql"
+  "$ROOT/supabase/migrations/20261222100000_ads_killswitch.sql"
 )
 
 echo "== Migraties (eerste keer)"

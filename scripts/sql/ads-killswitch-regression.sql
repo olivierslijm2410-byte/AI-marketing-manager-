@@ -149,5 +149,40 @@ begin
   raise notice 'T9 ok: RPC-rechten dichtgezet';
 end $$;
 
+-- T10: voortgang in het eigendomsregister. Een herhaalde activering (al aan) behoudt de voortgang;
+--      een overgang van uit naar aan reset haar.
+insert into public.ads_meta_objecten (meta_campaign_id, user_id, bevestigd_gepauzeerd_at)
+values ('META-T10', '00000000-0000-0000-0000-000000000001', now())
+on conflict (meta_campaign_id) do update set bevestigd_gepauzeerd_at = now();
+do $$
+declare v timestamptz;
+begin
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', true);
+  select bevestigd_gepauzeerd_at into v from public.ads_meta_objecten where meta_campaign_id = 'META-T10';
+  if v is null then raise exception 'T10 mislukt: herhaalde activering reset de voortgang'; end if;
+
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', false);
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', true);
+  select bevestigd_gepauzeerd_at into v from public.ads_meta_objecten where meta_campaign_id = 'META-T10';
+  if v is not null then raise exception 'T10 mislukt: nieuwe activering reset de voortgang niet'; end if;
+  raise notice 'T10 ok: voortgang blijft bij retry en wordt gereset bij nieuwe activering';
+end $$;
+
+-- T11: het eigendomsregister is niet leesbaar voor clientrollen (geen RLS-gat).
+do $$
+declare n integer; blocked boolean := false;
+begin
+  set local role authenticated;
+  perform set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-000000000001', true);
+  begin
+    select count(*) into n from public.ads_meta_objecten;
+  exception when insufficient_privilege then
+    blocked := true;
+  end;
+  reset role;
+  if not blocked then raise exception 'T11 mislukt: authenticated kan het eigendomsregister lezen'; end if;
+  raise notice 'T11 ok: eigendomsregister niet leesbaar voor clientrollen';
+end $$;
+
 -- Opruimen van de testvlag, zodat een volgende run schoon begint.
 update public.ads_killswitch set active = false where user_id = '00000000-0000-0000-0000-000000000001';

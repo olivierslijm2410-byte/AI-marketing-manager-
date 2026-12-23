@@ -17,6 +17,7 @@ interface AdsCampaignRow {
   post_id: string | null
   name: string
   objective: string | null
+  website_url: string | null
   status: string
   lifetime_budget: number
   daily_budget: number
@@ -113,7 +114,7 @@ Deno.serve(async (req) => {
 
     const { data: campaign, error: campaignError } = await admin
       .from("ads_campaigns")
-      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id")
+      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id, website_url")
       .eq("id", campaign_id)
       .eq("user_id", user.id)
       .maybeSingle<AdsCampaignRow>()
@@ -150,8 +151,8 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "De gekoppelde post is niet (meer) gepubliceerd op Instagram." }, 400)
     }
 
-    const ctaLink = channel.website_url ?? `https://www.facebook.com/${channel.facebook_page_id}`
-    if (campaign.objective === "verkeer" && !channel.website_url) {
+    const ctaLink = campaign.website_url ?? channel.website_url ?? `https://www.facebook.com/${channel.facebook_page_id}`
+    if (campaign.objective === "verkeer" && !campaign.website_url && !channel.website_url) {
       return jsonResponse({ error: "Voor een 'verkeer'-campagne is een website-URL vereist." }, 400)
     }
 

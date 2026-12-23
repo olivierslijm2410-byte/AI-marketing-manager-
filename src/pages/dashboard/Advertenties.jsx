@@ -241,6 +241,7 @@ function ApprovalConfirmModal({ approvalInfo, onClose, onDecided, onRequestAppro
         <p style={{ marginTop: '8px' }}>
           <strong>Doel:</strong> {OBJECTIVE_LABELS[proposedValue.objective] ?? capitalize(proposedValue.objective) ?? NOT_AVAILABLE}
         </p>
+        {proposedValue.website_url && <p>Website-URL: {proposedValue.website_url}</p>}
         <p style={{ marginTop: '8px' }}>
           <strong>Lifetime-budget:</strong> {formatCurrency(proposedValue.lifetime_budget, 'EUR')}
         </p>
@@ -294,7 +295,76 @@ function ApprovalConfirmModal({ approvalInfo, onClose, onDecided, onRequestAppro
   )
 }
 
-function AdCampaignCard({ campaign, onRequestApproval, onOpenModal, onCreateOnMeta }) {
+function ProposalEditor({ campaign, onSave, onCancel }) {
+  const targeting = campaign.targeting_json || {}
+  const [name, setName] = useState(campaign.name || '')
+  const [objective, setObjective] = useState(['bereik', 'verkeer'].includes(campaign.objective) ? campaign.objective : '')
+  const [lifetime, setLifetime] = useState(String(campaign.lifetime_budget ?? ''))
+  const [daily, setDaily] = useState(String(campaign.daily_budget ?? ''))
+  const [location, setLocation] = useState(targeting.locatie || '')
+  const [minAge, setMinAge] = useState(String(targeting.leeftijd_min ?? ''))
+  const [maxAge, setMaxAge] = useState(String(targeting.leeftijd_max ?? ''))
+  const [interests, setInterests] = useState(Array.isArray(targeting.interesses) ? targeting.interesses.join(', ') : '')
+  const [websiteUrl, setWebsiteUrl] = useState(campaign.website_url || '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event) {
+    event.preventDefault()
+    const lifetimeBudget = Number(lifetime)
+    const dailyBudget = Number(daily)
+    const ageMin = Number(minAge)
+    const ageMax = Number(maxAge)
+    const interestList = interests.split(',').map((item) => item.trim()).filter(Boolean)
+    if (!name.trim() || !objective || !location.trim() ||
+      !Number.isFinite(lifetimeBudget) || !Number.isFinite(dailyBudget) ||
+      lifetimeBudget <= 0 || dailyBudget <= 0 || dailyBudget > lifetimeBudget ||
+      !Number.isInteger(ageMin) || !Number.isInteger(ageMax) || ageMin < 18 || ageMax > 65 ||
+      ageMin > ageMax || interestList.length > 5 || interestList.some((item) => item.length > 80) ||
+      (objective === 'verkeer' && !websiteUrl.trim())) {
+      setError('Controleer doel, budgetten en doelgroep.')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const result = await onSave({
+        campaign_id: campaign.id, updated_at: campaign.updated_at, name: name.trim(), objective, website_url: websiteUrl.trim() || null,
+        lifetime_budget: lifetimeBudget, daily_budget: dailyBudget,
+        targeting_json: { locatie: location.trim(), leeftijd_min: ageMin, leeftijd_max: ageMax, interesses: interestList },
+      })
+      if (!result.ok) setError(result.error)
+    } catch {
+      setError('Opslaan mislukt. Herlaad de pagina en controleer het voorstel.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form onSubmit={submit} style={{ ...formStyle, marginTop: '12px' }}>
+      <h3>Voorstel aanpassen</h3>
+      <p><label>Naam <input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required /></label></p>
+      <p><label>Doel <select value={objective} onChange={(e) => setObjective(e.target.value)} required>
+        <option value="">Kies een doel</option>
+        <option value="bereik">Bereik</option>
+        <option value="verkeer">Verkeer</option>
+      </select></label></p>
+      <p><label>Website-URL {objective === 'verkeer' ? '(verplicht)' : '(optioneel)'} <input type="url" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required={objective === 'verkeer'} /></label></p>
+      <p><label>Lifetime-budget (€) <input type="number" min="0.01" step="0.01" value={lifetime} onChange={(e) => setLifetime(e.target.value)} required /></label></p>
+      <p><label>Dagbudget (€) <input type="number" min="0.01" step="0.01" value={daily} onChange={(e) => setDaily(e.target.value)} required /></label></p>
+      <p><label>Locatie <input value={location} onChange={(e) => setLocation(e.target.value)} maxLength={120} required /></label></p>
+      <p><label>Leeftijd vanaf <input type="number" min="18" max="65" step="1" value={minAge} onChange={(e) => setMinAge(e.target.value)} required /></label></p>
+      <p><label>Leeftijd tot <input type="number" min="18" max="65" step="1" value={maxAge} onChange={(e) => setMaxAge(e.target.value)} required /></label></p>
+      <p><label>Interesses, gescheiden door komma's <input value={interests} onChange={(e) => setInterests(e.target.value)} /></label></p>
+      {error && <p role="alert">{error}</p>}
+      <button type="submit" disabled={busy}>{busy ? 'Opslaan...' : 'Opslaan'}</button>{' '}
+      <button type="button" disabled={busy} onClick={onCancel}>Annuleren</button>
+    </form>
+  )
+}
+
+function AdCampaignCard({ campaign, onRequestApproval, onOpenModal, onCreateOnMeta, onSaveProposal }) {
   const [requestStatus, setRequestStatus] = useState('idle')
   const [requestError, setRequestError] = useState('')
   const [viewStatus, setViewStatus] = useState('idle')
@@ -302,6 +372,7 @@ function AdCampaignCard({ campaign, onRequestApproval, onOpenModal, onCreateOnMe
   const [createStatus, setCreateStatus] = useState('idle')
   const [createError, setCreateError] = useState('')
   const [createSucceeded, setCreateSucceeded] = useState(false)
+  const [editing, setEditing] = useState(false)
 
   async function handleRequestApprovalClick() {
     setRequestStatus('requesting')
@@ -370,12 +441,22 @@ function AdCampaignCard({ campaign, onRequestApproval, onOpenModal, onCreateOnMe
         <strong>Lifetime-budget:</strong> {formatCurrency(campaign.lifetime_budget, campaign.currency)} ·{' '}
         <strong>Dagbudget:</strong> {formatCurrency(campaign.daily_budget, campaign.currency)}
       </p>
+      {campaign.website_url && <p>Website-URL: {campaign.website_url}</p>}
       <p style={{ marginTop: '4px' }}>
         <strong>Targeting:</strong> {formatTargeting(campaign.targeting_json)}
       </p>
 
-      {campaign.status === 'voorstel' && (
+      {campaign.status === 'voorstel' && editing && (
+        <ProposalEditor campaign={campaign} onCancel={() => setEditing(false)} onSave={async (values) => {
+          const result = await onSaveProposal(values)
+          if (result.ok) setEditing(false)
+          return result
+        }} />
+      )}
+
+      {campaign.status === 'voorstel' && !editing && (
         <div style={{ marginTop: '12px' }}>
+          <button type="button" onClick={() => setEditing(true)}>Aanpassen</button>{' '}
           <button type="button" onClick={handleRequestApprovalClick} disabled={requestStatus === 'requesting'}>
             {requestStatus === 'requesting' ? 'Bezig...' : 'Vraag goedkeuring aan'}
           </button>
@@ -422,6 +503,9 @@ export default function Advertenties() {
   const [campaigns, setCampaigns] = useState([])
 
   const [selectedPostId, setSelectedPostId] = useState('')
+  const [objectiveInput, setObjectiveInput] = useState('auto')
+  const [campaignNameInput, setCampaignNameInput] = useState('')
+  const [websiteUrlInput, setWebsiteUrlInput] = useState('')
   const [maxLifetimeBudgetInput, setMaxLifetimeBudgetInput] = useState('')
   const [maxDailyBudgetInput, setMaxDailyBudgetInput] = useState('')
   const [proposalStatus, setProposalStatus] = useState('idle')
@@ -523,6 +607,13 @@ export default function Advertenties() {
     }
   }, [user.id, loadKillswitchStatus])
 
+  async function saveProposal(values) {
+    const { ok, data } = await callAdsFunction('update-ad-proposal', values)
+    if (!ok || !data.campaign) return { ok: false, error: data.error || 'Opslaan mislukt.' }
+    setCampaigns((previous) => previous.map((campaign) => campaign.id === data.campaign.id ? data.campaign : campaign))
+    return { ok: true }
+  }
+
   async function requestApproval({ id, name }) {
     const { ok, data } = await callAdsFunction('request-ad-approval', { campaign_id: id })
 
@@ -587,6 +678,9 @@ export default function Advertenties() {
     const { ok, data } = await callAdsFunction('generate-ad-proposal', {
       channel_id: instagramChannel.id,
       post_id: selectedPostId,
+      objective: objectiveInput === 'auto' ? null : objectiveInput,
+      name: campaignNameInput.trim() || null,
+      website_url: websiteUrlInput.trim() || null,
       max_lifetime_budget: maxLifetimeBudget,
       max_daily_budget: maxDailyBudget,
     })
@@ -612,6 +706,9 @@ export default function Advertenties() {
     setCampaigns((prev) => [newCampaign, ...prev])
     setProposalStatus('idle')
     setSelectedPostId('')
+    setObjectiveInput('auto')
+    setCampaignNameInput('')
+    setWebsiteUrlInput('')
     setMaxLifetimeBudgetInput('')
     setMaxDailyBudgetInput('')
   }
@@ -746,6 +843,39 @@ export default function Advertenties() {
         </div>
 
         <div style={{ marginTop: '12px' }}>
+          <label htmlFor="ad_objective">Campagnedoel</label>
+          <br />
+          <select
+            id="ad_objective"
+            value={objectiveInput}
+            onChange={(event) => setObjectiveInput(event.target.value)}
+            style={{ font: 'inherit', padding: '8px', marginTop: '4px' }}
+          >
+            <option value="auto">Laat AI kiezen</option>
+            <option value="bereik">Bereik</option>
+            <option value="verkeer">Verkeer</option>
+          </select>
+          <p>
+            <label htmlFor="ad_website_url">Website-URL {objectiveInput === 'verkeer' ? '(verplicht)' : '(optioneel)'}</label><br />
+            <input id="ad_website_url" type="url" value={websiteUrlInput} required={objectiveInput === 'verkeer'}
+              onChange={(event) => setWebsiteUrlInput(event.target.value)} placeholder="https://..." />
+          </p>
+        </div>
+
+        <div style={{ marginTop: '12px' }}>
+          <label htmlFor="ad_name">Campagnenaam (optioneel)</label>
+          <br />
+          <input
+            id="ad_name"
+            type="text"
+            maxLength={120}
+            value={campaignNameInput}
+            onChange={(event) => setCampaignNameInput(event.target.value)}
+            style={{ font: 'inherit', padding: '8px', marginTop: '4px' }}
+          />
+        </div>
+
+        <div style={{ marginTop: '12px' }}>
           <label htmlFor="ad_max_lifetime_budget">Maximum lifetime-budget (EUR)</label>
           <br />
           <input
@@ -813,6 +943,7 @@ export default function Advertenties() {
             onRequestApproval={requestApproval}
             onOpenModal={setModalInfo}
             onCreateOnMeta={createOnMeta}
+            onSaveProposal={saveProposal}
           />
         ))}
       </div>

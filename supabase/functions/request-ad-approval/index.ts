@@ -20,6 +20,7 @@ interface AdsCampaignRow {
   lifetime_budget: number
   daily_budget: number
   targeting_json: unknown
+  website_url: string | null
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -36,6 +37,7 @@ function buildProposedValueSnapshot(campaign: AdsCampaignRow) {
     lifetime_budget: campaign.lifetime_budget,
     daily_budget: campaign.daily_budget,
     targeting_json: campaign.targeting_json,
+    website_url: campaign.website_url,
   }
 }
 
@@ -76,7 +78,7 @@ Deno.serve(async (req) => {
 
     const { data: campaign, error: campaignError } = await admin
       .from("ads_campaigns")
-      .select("id, user_id, status, name, objective, lifetime_budget, daily_budget, targeting_json")
+      .select("id, user_id, status, name, objective, lifetime_budget, daily_budget, targeting_json, website_url")
       .eq("id", campaign_id)
       .eq("user_id", user.id)
       .maybeSingle<AdsCampaignRow>()

@@ -1,0 +1,86 @@
+// Unit-tests voor de doelgroep-vertaling naar Meta-targeting. Geen netwerk.
+// Draaien: node --test scripts/test-meta-targeting.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  parseTargeting,
+  pickGeoLocation,
+  pickInterest,
+  resolveTargeting,
+  buildAdsetTargeting,
+  verifyAdsetTargeting,
+} from '../supabase/functions/_shared/meta-targeting.mjs'
+
+const geldig = { locatie: 'Utrecht', leeftijd_min: 25, leeftijd_max: 45, interesses: ['koffie'] }
+
+test('geldige doelgroep wordt genormaliseerd', () => {
+  const p = parseTargeting({ ...geldig, locatie: '  Utrecht  ' })
+  assert.deepEqual(p, { locatie: 'Utrecht', leeftijdMin: 25, leeftijdMax: 45, interesses: ['koffie'] })
+})
+
+test('ongeldige doelgroep wordt geweigerd', () => {
+  const fout = [
+    null,
+    [],
+    { ...geldig, locatie: '' },
+    { ...geldig, leeftijd_min: 17 },
+    { ...geldig, leeftijd_max: 66 },
+    { ...geldig, leeftijd_min: 40, leeftijd_max: 30 },
+    { ...geldig, leeftijd_min: 25.5 },
+    { ...geldig, interesses: ['a', 'b', 'c', 'd', 'e', 'f'] },
+    { ...geldig, interesses: [''] },
+    { ...geldig, interesses: ['x'.repeat(81)] },
+  ]
+  for (const value of fout) assert.throws(() => parseTargeting(value), /ongeldige_targeting/)
+})
+
+test('locatie wordt alleen gekozen bij exacte NL-naam-match', () => {
+  const zoek = [
+    { key: '1', name: 'Utrecht Zuid', country_code: 'NL' },
+    { key: '2', name: 'Utrecht', country_code: 'DE' },
+    { key: '3', name: 'utrecht', country_code: 'NL' },
+  ]
+  assert.deepEqual(pickGeoLocation(zoek, 'Utrecht'), { key: '3', name: 'utrecht' })
+  assert.equal(pickGeoLocation([{ key: '2', name: 'Utrecht', country_code: 'DE' }], 'Utrecht'), null)
+  assert.equal(pickGeoLocation([], 'Utrecht'), null)
+})
+
+test('interesse wordt alleen gekozen bij exacte naam-match', () => {
+  assert.deepEqual(pickInterest([{ id: '6003', name: 'Koffie' }], 'koffie'), { id: '6003', name: 'Koffie' })
+  assert.equal(pickInterest([{ id: '9', name: 'Koffiezetapparaat' }], 'koffie'), null)
+})
+
+test('resolveTargeting gooit bij een onbekende locatie of interesse', async () => {
+  const search = async (type) => (type === 'adgeolocation' ? [] : [])
+  await assert.rejects(resolveTargeting(parseTargeting(geldig), search), /locatie_onbekend/)
+  const search2 = async (type) => (type === 'adgeolocation' ? [{ key: '2409', name: 'Utrecht', country_code: 'NL' }] : [])
+  await assert.rejects(resolveTargeting(parseTargeting(geldig), search2), /interesse_onbekend/)
+})
+
+test('buildAdsetTargeting zet stad, leeftijd en interesses; geen vast land', () => {
+  const resolved = { geo: { key: '2409', name: 'Utrecht' }, interests: [{ id: '6003', name: 'Koffie' }] }
+  const t = buildAdsetTargeting(parseTargeting(geldig), resolved)
+  assert.deepEqual(t.geo_locations, { cities: [{ key: '2409' }] })
+  assert.equal(t.age_min, 25)
+  assert.equal(t.age_max, 45)
+  assert.deepEqual(t.flexible_spec, [{ interests: [{ id: '6003', name: 'Koffie' }] }])
+  assert.equal(t.geo_locations.countries, undefined)
+})
+
+test('buildAdsetTargeting laat flexible_spec weg zonder interesses', () => {
+  const t = buildAdsetTargeting(parseTargeting({ ...geldig, interesses: [] }), { geo: { key: '2409' }, interests: [] })
+  assert.equal(t.flexible_spec, undefined)
+})
+
+test('verifyAdsetTargeting: exact overeenkomend = geen afwijkingen', () => {
+  const expected = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409' }, interests: [{ id: '6003', name: 'Koffie' }] })
+  assert.deepEqual(verifyAdsetTargeting(structuredClone(expected), expected), [])
+})
+
+test('verifyAdsetTargeting: afwijkingen worden per veld gemeld', () => {
+  const expected = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409' }, interests: [{ id: '6003', name: 'Koffie' }] })
+  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), age_min: 18 }, expected), ['age_min'])
+  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), geo_locations: { cities: [{ key: '999' }] } }, expected), ['locatie'])
+  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), flexible_spec: undefined }, expected), ['interesses'])
+  assert.deepEqual(verifyAdsetTargeting(undefined, expected), ['targeting_ontbreekt'])
+})

@@ -3,6 +3,7 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
 import { metaCodeText, metaDeleteConfirmed, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 import { creationFailureOutcome } from "../_shared/killswitch.mjs"
+import { buildAdsetTargeting, parseTargeting, resolveTargeting, verifyAdsetTargeting } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -23,6 +24,7 @@ interface AdsCampaignRow {
   daily_budget: number
   currency: string
   meta_campaign_id: string | null
+  targeting_json: unknown
 }
 
 interface ChannelRow {
@@ -114,7 +116,7 @@ Deno.serve(async (req) => {
 
     const { data: campaign, error: campaignError } = await admin
       .from("ads_campaigns")
-      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id, website_url")
+      .select("id, user_id, channel_id, post_id, name, objective, status, lifetime_budget, daily_budget, currency, meta_campaign_id, website_url, targeting_json")
       .eq("id", campaign_id)
       .eq("user_id", user.id)
       .maybeSingle<AdsCampaignRow>()
@@ -154,6 +156,29 @@ Deno.serve(async (req) => {
     const ctaLink = campaign.website_url ?? channel.website_url ?? `https://www.facebook.com/${channel.facebook_page_id}`
     if (campaign.objective === "verkeer" && !campaign.website_url && !channel.website_url) {
       return jsonResponse({ error: "Voor een 'verkeer'-campagne is een website-URL vereist." }, 400)
+    }
+
+    // Doelgroep vertalen naar Meta-targeting VÓÓR er iets op Meta wordt aangemaakt. Lukt dat niet exact,
+    // dan wordt er niets aangemaakt en stoppen we (fail-closed): nooit een andere of lege doelgroep.
+    let parsedTargeting: ReturnType<typeof parseTargeting>
+    let expectedTargeting: ReturnType<typeof buildAdsetTargeting>
+    try {
+      parsedTargeting = parseTargeting(campaign.targeting_json)
+      const resolved = await resolveTargeting(parsedTargeting, async (type: string, q: string) => {
+        const params: Record<string, string> = type === "adgeolocation"
+          ? { type, q, location_types: JSON.stringify(["city"]) }
+          : { type, q }
+        const res = await metaRequest({ method: "GET", path: "/search", params, token })
+        if (res.kind !== "ok" || !Array.isArray(res.body?.data)) throw new Error("meta_zoeken_mislukt")
+        return res.body.data
+      })
+      expectedTargeting = buildAdsetTargeting(parsedTargeting, resolved)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ""
+      if (msg === "ongeldige_targeting") return jsonResponse({ error: "De doelgroep van deze campagne is ongeldig." }, 400)
+      if (msg === "locatie_onbekend") return jsonResponse({ error: "De locatie is bij Meta niet gevonden (alleen plaatsen in Nederland). Pas de locatie aan." }, 400)
+      if (msg === "interesse_onbekend") return jsonResponse({ error: "Een interesse is bij Meta niet gevonden. Pas de interesses aan." }, 400)
+      return jsonResponse({ error: "De doelgroep kon niet worden opgezocht bij Meta. Probeer het opnieuw." }, 502)
     }
 
     // Stap 1: ATOMISCHE CLAIM. Alleen één aanroep krijgt hem; de vlag wordt in dezelfde transactie gecontroleerd.
@@ -205,6 +230,8 @@ Deno.serve(async (req) => {
         status: "PAUSED",
         special_ad_categories: [],
         is_adset_budget_sharing_enabled: "false",
+        // Externe budgetbegrenzing: Meta stopt met uitgeven zodra het lifetime-budget (in centen) is bereikt.
+        spend_cap: Math.round(campaign.lifetime_budget * 100),
       }),
       token,
     })
@@ -256,6 +283,22 @@ Deno.serve(async (req) => {
       )
     }
 
+    // Controle vóór live gebruik: de spend_cap moet op Meta exact staan. Anders gaat er geen advertentieset aan.
+    const capRes = await metaRequest({ method: "GET", path: `/${metaCampaignId}`, params: { fields: "spend_cap" }, token })
+    const verwachteCap = Math.round(campaign.lifetime_budget * 100)
+    if (capRes.kind !== "ok" || Number(capRes.body?.spend_cap) !== verwachteCap) {
+      const cleaned = await cleanup(metaCampaignId, "campagne (spend_cap onbevestigd)")
+      await markFailed(`spend_cap_onbevestigd (${capRes.kind})`)
+      return jsonResponse(
+        {
+          error: cleaned
+            ? "De budgetbegrenzing kon niet op Meta worden bevestigd. De campagne is teruggedraaid."
+            : "De budgetbegrenzing kon niet op Meta worden bevestigd en de campagne kon niet worden teruggedraaid. Handmatige controle in Meta Ads Manager is nodig.",
+        },
+        502,
+      )
+    }
+
     // Stap 2b: Meta-ID DIRECT opslaan. Zo blijft een latere fout herstelbaar via de noodstop.
     const { data: stored, error: storeError } = await admin
       .from("ads_campaigns")
@@ -279,7 +322,7 @@ Deno.serve(async (req) => {
         billing_event: "IMPRESSIONS",
         optimization_goal: optimizationGoal,
         bid_strategy: "LOWEST_COST_WITHOUT_CAP",
-        targeting: { geo_locations: { countries: ["NL"] }, age_min: 18, age_max: 65 },
+        targeting: expectedTargeting,
         status: "PAUSED",
         dsa_beneficiary: "OS Digital Commerce",
         dsa_payor: "OS Digital Commerce",
@@ -292,6 +335,16 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Meta-advertentieset aanmaken mislukt." }, 502)
     }
     const adSetId = String(adSetRes.body.id)
+
+    // Controle: de teruggelezen doelgroep op Meta moet overeenkomen met wat we hebben aangevraagd.
+    const setRes = await metaRequest({ method: "GET", path: `/${adSetId}`, params: { fields: "targeting" }, token })
+    const afwijkingen = setRes.kind === "ok" ? verifyAdsetTargeting(setRes.body?.targeting, expectedTargeting) : ["meta_leesfout"]
+    if (afwijkingen.length > 0) {
+      await cleanup(adSetId, "advertentieset (targeting onbevestigd)")
+      await cleanup(metaCampaignId, "campagne (targeting onbevestigd)")
+      await markFailed(`targeting_onbevestigd (${afwijkingen.join(",")})`)
+      return jsonResponse({ error: "De doelgroep kon niet worden bevestigd op Meta. De campagne is teruggedraaid." }, 502)
+    }
 
     // Stap 4: creative.
     const creativeRes = await metaRequest({

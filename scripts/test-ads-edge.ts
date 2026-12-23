@@ -32,6 +32,10 @@ const cfg = {
   metaPauseStatus: {} as Record<string, string>,
   metaCalls: [] as { method: string; path: string; body: string }[],
   newCampaignId: "M-NEW",
+  spendCapOverride: undefined as unknown,
+  adsetTargetingOverride: undefined as unknown,
+  campaignSpendCap: {} as Record<string, unknown>,
+  adsetTargeting: {} as Record<string, unknown>,
 }
 function resetCfg() {
   cfg.registryInsertFails = 0
@@ -43,6 +47,10 @@ function resetCfg() {
   cfg.metaPauseStatus = {}
   cfg.metaCalls = []
   cfg.newCampaignId = "M-NEW"
+  cfg.spendCapOverride = undefined
+  cfg.adsetTargetingOverride = undefined
+  cfg.campaignSpendCap = {}
+  cfg.adsetTargeting = {}
 }
 
 function json(body: unknown, status = 200): Response {
@@ -168,8 +176,34 @@ async function metaHandle(url: URL, method: string, bodyText: string, headers: H
   if (headers.get("Authorization") !== "Bearer SECRET_META_TOKEN") return json({ error: { code: 190 } }, 401)
   const path = url.pathname.replace(/^\/v23\.0/, "")
   cfg.metaCalls.push({ method, path, body: bodyText })
-  if (method === "POST" && /^\/act_\d+\/campaigns$/.test(path)) return json({ id: cfg.newCampaignId })
-  if (method === "POST" && /^\/act_\d+\/adsets$/.test(path)) return json({ id: "AS1" })
+  if (method === "POST" && /^\/act_\d+\/campaigns$/.test(path)) {
+    cfg.campaignSpendCap[cfg.newCampaignId] = new URLSearchParams(bodyText).get("spend_cap")
+    return json({ id: cfg.newCampaignId })
+  }
+  if (method === "POST" && /^\/act_\d+\/adsets$/.test(path)) {
+    const t = new URLSearchParams(bodyText).get("targeting")
+    cfg.adsetTargeting["AS1"] = t ? JSON.parse(t) : null
+    return json({ id: "AS1" })
+  }
+  if (method === "GET" && path === "/search") {
+    const params = new URL(url).searchParams
+    const q = params.get("q") ?? ""
+    if (params.get("type") === "adgeolocation") {
+      return json({ data: q === "Utrecht" ? [{ key: "2409", name: "Utrecht", country_code: "NL", type: "city" }] : [] })
+    }
+    if (params.get("type") === "adinterest") {
+      return json({ data: q.toLowerCase() === "koffie" ? [{ id: "6003", name: "Koffie" }] : [] })
+    }
+    return json({ data: [] })
+  }
+  if (method === "GET" && /^\/M-/.test(path) && new URL(url).searchParams.get("fields") === "spend_cap") {
+    const cap = cfg.spendCapOverride !== undefined ? cfg.spendCapOverride : cfg.campaignSpendCap[decodeURIComponent(path.slice(1))]
+    return json({ spend_cap: cap })
+  }
+  if (method === "GET" && /^\/AS\d+$/.test(path) && new URL(url).searchParams.get("fields") === "targeting") {
+    const t = cfg.adsetTargetingOverride !== undefined ? cfg.adsetTargetingOverride : cfg.adsetTargeting[path.slice(1)]
+    return json({ targeting: t })
+  }
   if (method === "POST" && /^\/act_\d+\/adcreatives$/.test(path)) return json({ id: "CR1" })
   if (method === "POST" && /^\/act_\d+\/ads$/.test(path)) return json({ id: "AD1" })
   const idMatch = path.match(/^\/([^/]+)$/)
@@ -334,6 +368,7 @@ function seedCreate() {
   db.ads_campaigns.push({
     id: "cmp1", user_id: USER, channel_id: "ch1", post_id: "p1", name: "Campagne", objective: "verkeer", status: "goedgekeurd",
     lifetime_budget: 100, daily_budget: 10, currency: "EUR", meta_campaign_id: null, meta_create_claimed_at: null, meta_error: null,
+    targeting_json: { locatie: "Utrecht", leeftijd_min: 25, leeftijd_max: 45, interesses: ["koffie"] },
   })
 }
 
@@ -381,6 +416,75 @@ cfg.deleteResponse = { status: 500, body: { error: { code: 1 } } }
   const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
   check("create C3: mislukte verwijdering = handmatige controle (500)", r.status === 500 && String(await r.text()).includes("Handmatige"), `status ${r.status}`)
   check("create C3: handmatige_controle_nodig op de campagne", c.meta_error === "handmatige_controle_nodig")
+}
+
+// ================= create-meta-campaign: doelgroep en budgetbegrenzing =================
+const metaCampaignPosts = () => cfg.metaCalls.filter((c) => c.method === "POST" && /^\/act_\d+\/campaigns$/.test(c.path))
+
+// T1: happy path: doelgroep en spend_cap komen op Meta, en de controles slagen.
+seedCreate()
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const body = await r.json()
+  check("doelgroep T1: happy path slaagt (200)", r.status === 200, `status ${r.status} ${JSON.stringify(body)}`)
+  const adsetPost = cfg.metaCalls.find((c) => c.method === "POST" && /^\/act_\d+\/adsets$/.test(c.path))
+  const targeting = adsetPost ? JSON.parse(new URLSearchParams(adsetPost.body).get("targeting") ?? "null") : null
+  check("doelgroep T1: locatie wordt als stad-ID verstuurd (Utrecht = 2409)", JSON.stringify(targeting?.geo_locations?.cities) === JSON.stringify([{ key: "2409" }]), JSON.stringify(targeting))
+  check("doelgroep T1: leeftijd 25-45 wordt verstuurd (niet de vaste 18-65)", targeting?.age_min === 25 && targeting?.age_max === 45, JSON.stringify(targeting))
+  check("doelgroep T1: interesse Koffie wordt als flexible_spec verstuurd", targeting?.flexible_spec?.[0]?.interests?.[0]?.id === "6003", JSON.stringify(targeting))
+  check("doelgroep T1: geen hardcoded land NL meer in targeting", targeting?.geo_locations?.countries === undefined)
+  check("budget T1: spend_cap = lifetime-budget in centen (10000)", cfg.campaignSpendCap["M-NEW"] === "10000", JSON.stringify(cfg.campaignSpendCap))
+}
+
+// T2: spend_cap op Meta wijkt af -> niets verder aanmaken, campagne teruggedraaid, geen succes.
+seedCreate()
+cfg.spendCapOverride = 999999
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("budget T2: afwijkende spend_cap = geen succes (502)", r.status === 502, `status ${r.status}`)
+  check("budget T2: geen advertentieset aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /adsets$/.test(x.path)))
+  check("budget T2: campagne teruggedraaid bij Meta", cfg.metaCalls.some((x) => x.method === "POST" && x.path === "/M-NEW" && x.body.includes("DELETED")))
+  check("budget T2: status mislukt met spend_cap_onbevestigd", c.status === "mislukt" && String(c.meta_error).startsWith("spend_cap_onbevestigd"), JSON.stringify({ s: c.status, e: c.meta_error }))
+}
+
+// T3: Meta slaat de doelgroep anders op dan gevraagd -> teruggedraaid, geen advertentie.
+seedCreate()
+cfg.adsetTargetingOverride = { age_min: 18, age_max: 65, geo_locations: { cities: [{ key: "2409" }] } }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("doelgroep T3: afwijkende targeting = geen succes (502)", r.status === 502, `status ${r.status}`)
+  check("doelgroep T3: geen advertentie aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /\/ads$/.test(x.path)))
+  check("doelgroep T3: advertentieset en campagne teruggedraaid", cfg.metaCalls.filter((x) => x.body.includes("DELETED")).length >= 2)
+  check("doelgroep T3: status mislukt met targeting_onbevestigd", String(c.meta_error).startsWith("targeting_onbevestigd"), String(c.meta_error))
+}
+
+// T4: locatie niet gevonden -> 400, er wordt NIETS op Meta aangemaakt (ook geen campagne).
+seedCreate()
+db.ads_campaigns[0].targeting_json = { locatie: "Nergensdorp", leeftijd_min: 25, leeftijd_max: 45, interesses: ["koffie"] }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("doelgroep T4: onbekende locatie = 400", r.status === 400, `status ${r.status}`)
+  check("doelgroep T4: geen Meta-campagne aangemaakt", metaCampaignPosts().length === 0)
+  check("doelgroep T4: campagne niet in een aanmaak-claim gezet", db.ads_campaigns[0].meta_create_claimed_at == null)
+}
+
+// T5: interesse niet gevonden -> 400, er wordt NIETS op Meta aangemaakt.
+seedCreate()
+db.ads_campaigns[0].targeting_json = { locatie: "Utrecht", leeftijd_min: 25, leeftijd_max: 45, interesses: ["onbekend ding"] }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("doelgroep T5: onbekende interesse = 400", r.status === 400, `status ${r.status}`)
+  check("doelgroep T5: geen Meta-campagne aangemaakt", metaCampaignPosts().length === 0)
+}
+
+// T6: ongeldige doelgroep (leeftijd 17) -> 400 zonder Meta-aanroep.
+seedCreate()
+db.ads_campaigns[0].targeting_json = { locatie: "Utrecht", leeftijd_min: 17, leeftijd_max: 45, interesses: [] }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("doelgroep T6: ongeldige leeftijd = 400 zonder Meta-aanroep", r.status === 400 && cfg.metaCalls.length === 0, `status ${r.status}`)
 }
 
 console.log(`\n${failures === 0 ? `Alle ${passes} end-to-end tests geslaagd.` : `${failures} test(s) mislukt, ${passes} geslaagd.`}`)

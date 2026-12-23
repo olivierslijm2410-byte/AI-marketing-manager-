@@ -32,6 +32,7 @@ MIGRATIONS=(
   "$ROOT/supabase/migrations/20261222090000_create_ads_tables.sql"
   "$ROOT/supabase/migrations/20261222100000_ads_killswitch.sql"
   "$ROOT/supabase/migrations/20261223160000_edit_ad_proposals.sql"
+  "$ROOT/supabase/migrations/20261223170000_ads_atomic_approval.sql"
 )
 
 echo "== Migraties (eerste keer)"
@@ -51,6 +52,9 @@ echo "== Regressietests (database)"
 
 echo "== Regressietests voorstel bewerken (E1-E7)"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-edit-proposal-regression.sql"
+
+echo "== Regressietests atomische goedkeuring (A1-A10)"
+"${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-atomic-approval-regression.sql"
 
 echo "== Concurrency: activatie en killswitch tegelijk"
 # Sessie A houdt de claim vast (vlag uit, FOR SHARE) gedurende 3 seconden.

@@ -39,6 +39,8 @@ const cfg = {
   deleteUnconfirmedIds: [] as string[], // Meta-IDs waarvoor de verwijdering NIET wordt bevestigd (HTTP 200 zonder success)
   deletedIds: [] as string[], // IDs die Meta na een bevestigde verwijdering als verwijderd behandelt (pauzeren faalt)
   deletionRecordFails: 0, // aantal mislukte aanroepen van ads_record_meta_deletion
+  onPauseVerify: null as null | ((id: string) => void), // haak: draait na de Meta-PAUSED-bevestiging, vóór de databaseupdate
+  registryReadFails: false, // lezen van ads_meta_objecten faalt
 }
 function resetCfg() {
   cfg.registryInsertFails = 0
@@ -57,6 +59,8 @@ function resetCfg() {
   cfg.deleteUnconfirmedIds = []
   cfg.deletedIds = []
   cfg.deletionRecordFails = 0
+  cfg.onPauseVerify = null
+  cfg.registryReadFails = false
 }
 
 function json(body: unknown, status = 200): Response {
@@ -93,6 +97,9 @@ function restHandle(url: URL, method: string, headers: Headers, bodyText: string
   const limit = url.searchParams.get("limit")
 
   // Gedrag per tabel/schakelaar
+  if (method === "GET" && table === "ads_meta_objecten" && cfg.registryReadFails) {
+    return json({ message: "mock: leesfout register" }, 500)
+  }
   if (method === "GET" && table === "ads_campaigns" && cfg.campaignReadFails && url.searchParams.get("select") === "status") {
     return json({ message: "mock: leesfout" }, 500)
   }
@@ -258,6 +265,7 @@ async function metaHandle(url: URL, method: string, bodyText: string, headers: H
   }
   if (method === "GET" && idMatch) {
     const id = decodeURIComponent(idMatch[1])
+    if (cfg.onPauseVerify) cfg.onPauseVerify(id)
     return json({ status: cfg.metaPauseStatus[id] ?? "PAUSED" })
   }
   return json({ error: { code: 100 } }, 400)
@@ -786,6 +794,94 @@ cfg.adsetTargetingOverride = { age_min: 25, age_max: 45, geo_locations: { cities
   check("targeting T9: geen creative aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /adcreatives$/.test(x.path)))
   check("targeting T9: geen advertentie aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /\/ads$/.test(x.path)))
   check("targeting T9: afwijking benoemt location_types en targeting_automation", String(db.ads_campaigns[0].meta_error).includes("location_types") && String(db.ads_campaigns[0].meta_error).includes("targeting_automation"), String(db.ads_campaigns[0].meta_error))
+}
+
+// ================= Race: cleanup tussen de Meta-PAUSED-bevestiging en de databaseupdate =================
+// Deterministisch: de haak (onPauseVerify) voert de gelijktijdige cleanup uit op het exacte moment.
+function seedRace(campStatus = "goedgekeurd", metaErr: string | null = null) {
+  resetDb()
+  resetCfg()
+  db.ads_killswitch.push({ user_id: USER, active: false })
+  db.ads_campaigns.push({ id: "cmpR", user_id: USER, status: campStatus, meta_error: metaErr, meta_campaign_id: "M-R", name: "R", lifetime_budget: 100, daily_budget: 10 })
+  db.ads_meta_objecten.push({ meta_campaign_id: "M-R", user_id: USER, campaign_id: "cmpR", bevestigd_gepauzeerd_at: null, laatste_poging_at: null, verwijderd_bevestigd_at: null, verwijder_uitkomsten: [] })
+}
+// Simuleert cleanup die de campagne verwijdert (Meta bevestigt) en het register + campagne bijwerkt.
+function cleanupTussen(uitkomsten: Row[], campMetaError: string) {
+  return (id: string) => {
+    if (id !== "M-R" || !cfg.onPauseVerify) return
+    cfg.onPauseVerify = null
+    const r = db.ads_meta_objecten.find((x) => x.meta_campaign_id === "M-R")
+    if (r) { r.verwijderd_bevestigd_at = new Date().toISOString(); r.verwijder_uitkomsten = uitkomsten }
+    const c = db.ads_campaigns.find((x) => x.id === "cmpR")
+    if (c) { c.status = "mislukt"; c.meta_error = campMetaError }
+  }
+}
+const open = [{ id: "M-R", label: "campagne", bevestigd: true }, { id: "AS1", label: "advertentieset", bevestigd: false }]
+const alles = [{ id: "M-R", label: "campagne", bevestigd: true }, { id: "AS1", label: "advertentieset", bevestigd: true }]
+
+// RC1: cleanup na PAUSED met open onderdeel -> volledig:false, open ID's zichtbaar, geen succes.
+seedRace()
+cfg.onPauseVerify = cleanupTussen(open, "handmatige_controle_nodig")
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("race RC1: open onderdeel = geen 200", r.status !== 200, `status ${r.status}`)
+  check("race RC1: volledig = false", b.volledig === false, JSON.stringify(b))
+  check("race RC1: open object-ID AS1 in niet_bevestigd", (b.niet_bevestigd ?? []).some((m: Row) => m.reden === "handmatige_controle_nodig" && (m.objecten ?? []).includes("AS1")), JSON.stringify(b.niet_bevestigd))
+  check("race RC1: campagne niet als gepauzeerd gemeld", !(b.campaign_ids ?? []).includes("cmpR"))
+}
+
+// RC2: dezelfde race, volledig bevestigde verwijdering -> overslaan, geen fout, geen handmatige controle.
+seedRace()
+cfg.onPauseVerify = cleanupTussen(alles, "targeting_onbevestigd")
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("race RC2: volledig bevestigde verwijdering = 200", r.status === 200 && b.volledig === true, `status ${r.status} ${JSON.stringify(b)}`)
+  check("race RC2: geen PAUSED na verwijdering (alleen de ene poging vóór de haak)", cfg.metaCalls.filter((c) => c.method === "POST" && c.path === "/M-R").length === 1)
+}
+
+// RC3: registerleesfout én voortgangsschrijffout na de PAUSED-bevestiging -> nooit volledig succes.
+seedRace()
+cfg.onPauseVerify = (id) => { if (id === "M-R") { cfg.onPauseVerify = null; cfg.registryProgressZero = true; cfg.registryReadFails = true } }
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("race RC3: lees- en schrijffout = geen 200", r.status !== 200 && b.volledig === false, `status ${r.status}`)
+}
+
+// RC4: alleen de voortgangsschrijf faalt (nul rijen), het register is leesbaar en de rij is niet verwijderd -> geen succes.
+seedRace()
+cfg.onPauseVerify = (id) => { if (id === "M-R") { cfg.onPauseVerify = null; cfg.registryProgressZero = true } }
+{
+  const r = await callFn(pauseAll, {})
+  check("race RC4: voortgang niet opgeslagen = 502 volledig false", r.status === 502 && (await r.clone().json()).volledig === false, `status ${r.status}`)
+}
+
+// RC5: ontbrekende registerrij na de PAUSED-bevestiging -> nooit volledig succes.
+seedRace()
+cfg.onPauseVerify = (id) => { if (id === "M-R") { cfg.onPauseVerify = null; db.ads_meta_objecten.length = 0 } }
+{
+  const r = await callFn(pauseAll, {})
+  check("race RC5: ontbrekende rij = geen 200", r.status !== 200, `status ${r.status}`)
+}
+
+// RC6: gelijktijdige killswitch-verzoeken terwijl cleanup met open onderdeel intussen plaatsvindt -> beide onvolledig.
+seedRace()
+cfg.onPauseVerify = cleanupTussen(open, "handmatige_controle_nodig")
+{
+  const [x, y] = await Promise.all([callFn(pauseAll, {}), callFn(pauseAll, {})])
+  const bx = await x.json()
+  const by = await y.json()
+  check("race RC6: gelijktijdige verzoeken: geen van beide volledig", bx.volledig !== true && by.volledig !== true, `${x.status} ${y.status}`)
+}
+
+// RC7: lokale statusrace: campagne al 'mislukt' met handmatige controle, Meta bevestigt pauzeren -> lokaal niet succesvol.
+seedRace("mislukt", "handmatige_controle_nodig")
+{
+  const r = await callFn(pauseAll, {})
+  const b = await r.json()
+  check("race RC7: lokale status handmatig = geen 200", r.status !== 200 && b.volledig === false, `status ${r.status} ${JSON.stringify(b)}`)
 }
 
 console.log(`\n${failures === 0 ? `Alle ${passes} end-to-end tests geslaagd.` : `${failures} test(s) mislukt, ${passes} geslaagd.`}`)

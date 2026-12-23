@@ -146,19 +146,39 @@ Deno.serve(async (req) => {
     unresolved.push(...verdeling.handmatig)
     const targets = orderPauseTargets(verdeling.doelen, user.id)
 
-    // Herbeoordeling na een mislukte of onzekere poging: is de campagne ondertussen (door cleanup) verwijderd?
-    // Retourneert null als de campagne nog niet als verwijderd geldt (dan blijft de fout zichtbaar).
-    const herbeoordeel = async (metaId: string): Promise<{ meta: { status: string; reden?: string } } | null> => {
+    // Leest de actuele registerstatus van één campagne. Alleen een echt gelezen rij telt. Een ontbrekende rij of een
+    // leesfout is 'fout' en nooit een succes.
+    type RegisterStaat =
+      | { staat: "verwijderd" }
+      | { staat: "handmatig"; objecten: string[] }
+      | { staat: "niet_verwijderd" }
+      | { staat: "fout" }
+    const leesRegister = async (metaId: string): Promise<RegisterStaat> => {
       const { data: row, error } = await admin
         .from("ads_meta_objecten")
         .select("meta_campaign_id, user_id, campaign_id, verwijderd_bevestigd_at, verwijder_uitkomsten")
         .eq("meta_campaign_id", metaId)
         .eq("user_id", user.id)
         .maybeSingle()
-      if (error || !row?.verwijderd_bevestigd_at) return null
+      if (error || !row) return { staat: "fout" }
+      if (!row.verwijderd_bevestigd_at) return { staat: "niet_verwijderd" }
       const beoordeling = splitRegistryRows([{ ...row, user_id: user.id }], user.id)
-      if (beoordeling.verwijderdOk.length === 1) return { meta: { status: "verwijderd" } }
-      return { meta: { status: "onbekend", reden: "handmatige_controle_nodig" } }
+      if (beoordeling.verwijderdOk.length === 1) return { staat: "verwijderd" }
+      return { staat: "handmatig", objecten: beoordeling.handmatig[0]?.objecten ?? ["onbekend"] }
+    }
+
+    // Vertaalt een verwijderde of handmatige registerstaat naar een resultaat. Null = geen verwijderstatus bekend.
+    const uitRegister = (
+      target: { campaignId: string | null; metaId: string },
+      staat: RegisterStaat,
+    ): { campaignId: string | null; metaId: string; meta: { status: string; reden?: string; objecten?: string[] }; dbOk: boolean } | null => {
+      if (staat.staat === "verwijderd") {
+        return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "verwijderd" }, dbOk: true }
+      }
+      if (staat.staat === "handmatig") {
+        return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "onbekend", reden: "handmatige_controle_nodig", objecten: staat.objecten }, dbOk: false }
+      }
+      return null
     }
 
     // Stap 4: pauzeren op Meta, één retry bij een twijfelachtige time-out, daarna direct voortgang opslaan.
@@ -166,7 +186,7 @@ Deno.serve(async (req) => {
       targets,
       CONCURRENCY,
       async (target: { campaignId: string | null; metaId: string }) => {
-        // Stap 4a: poging DUURZAAM vastleggen vóór de Meta-aanroep. Lukt dat niet, dan roepen we Meta niet aan.
+        // Stap 4a: poging DUURZAAM vastleggen vóór de Meta-aanroep. Alleen niet-verwijderde rijen; anders geen Meta-aanroep.
         const attemptAt = new Date().toISOString()
         const { data: attempted, error: attemptError } = await admin
           .from("ads_meta_objecten")
@@ -176,9 +196,9 @@ Deno.serve(async (req) => {
           .is("verwijderd_bevestigd_at", null)
           .select("meta_campaign_id")
         if (!attemptError && (attempted ?? []).length === 0) {
-          // Geen rij bijgewerkt: de campagne is intussen (door cleanup) verwijderd. Geen PAUSED-aanroep.
-          const verwijderd = await herbeoordeel(target.metaId)
-          if (verwijderd) return { campaignId: target.campaignId, metaId: target.metaId, ...verwijderd, dbOk: true }
+          // Geen rij bijgewerkt: intussen verwijderd door cleanup, of de rij ontbreekt. Alleen een gelezen verwijderstatus telt.
+          const r = uitRegister(target, await leesRegister(target.metaId))
+          if (r) return r
         }
         if (attemptError || !registryWriteOk(attempted)) {
           console.error("Poging kon niet worden vastgelegd; Meta niet aangeroepen")
@@ -191,14 +211,15 @@ Deno.serve(async (req) => {
         }
         if (meta.status !== "bevestigd") {
           // Een mislukte pauze kan het gevolg zijn van een gelijktijdige verwijdering: dan geen fout melden.
-          const verwijderd = await herbeoordeel(target.metaId)
-          if (verwijderd) return { campaignId: target.campaignId, metaId: target.metaId, ...verwijderd, dbOk: true }
+          const r = uitRegister(target, await leesRegister(target.metaId))
+          if (r) return r
         }
 
         let dbOk = true
         let lokaal: "gepauzeerd" | "ongewijzigd" | null = null
         if (meta.status === "bevestigd") {
-          // Stap 4b: lokale status. Controleer dat de verwachte rij is bijgewerkt, anders geen succes.
+          // Stap 4b: lokale status. Controleer dat de verwachte rij is bijgewerkt. Een campagne die door cleanup
+          // handmatige controle vraagt, is nooit een succes, ook niet als de status daarna 'mislukt' is.
           if (target.campaignId) {
             const { data: updated, error } = await admin
               .from("ads_campaigns")
@@ -210,29 +231,36 @@ Deno.serve(async (req) => {
             const updatedCount = (updated ?? []).length
             let readOk = false
             let statusAfter: string | undefined
+            let metaErrorAfter: string | null | undefined
             if (!error && updatedCount === 0) {
               // Nul rijen: de status daarna moet succesvol gelezen zijn; anders geen succes.
               const { data: current, error: readError } = await admin
                 .from("ads_campaigns")
-                .select("status")
+                .select("status, meta_error")
                 .eq("id", target.campaignId)
                 .eq("user_id", user.id)
                 .maybeSingle()
               readOk = !readError && current !== null && current !== undefined
               statusAfter = current?.status
+              metaErrorAfter = current?.meta_error
             }
             dbOk = campaignUpdateOk({ error, updatedCount, readOk, statusAfter })
+              && metaErrorAfter !== "handmatige_controle_nodig"
             lokaal = updatedCount === 1 ? "gepauzeerd" : "ongewijzigd"
             if (!dbOk) console.error("Campagnestatus niet (correct) bijgewerkt na Meta-pauzering")
           }
-          // Stap 4c: voortgang in het register. Pas als die is opgeslagen telt de campagne als klaar.
+          // Stap 4c: voortgang in het register, voorwaardelijk op 'nog niet verwijderd'. Een gelijktijdige verwijdering
+          // mag nooit als volledig succes eindigen; bij nul gewijzigde rijen lezen we de actuele registerstaat opnieuw.
           const { data: progress, error: progressError } = await admin
             .from("ads_meta_objecten")
             .update({ bevestigd_gepauzeerd_at: new Date().toISOString() })
             .eq("meta_campaign_id", target.metaId)
             .eq("user_id", user.id)
+            .is("verwijderd_bevestigd_at", null)
             .select("meta_campaign_id")
           if (progressError || !registryWriteOk(progress)) {
+            const r = uitRegister(target, await leesRegister(target.metaId))
+            if (r) return r
             dbOk = false
             console.error("Voortgang in register is niet (correct) opgeslagen")
           }

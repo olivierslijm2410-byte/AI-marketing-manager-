@@ -134,6 +134,7 @@ export function summarizeKillswitchRun({ results, unresolved = /** @type {any[]}
       meta_campaign_id: r.metaId,
       status: confirmed ? "bevestigd" : (r.meta?.status ?? "onbekend"),
       reden: confirmed ? "db_bijwerken_mislukt" : (r.meta?.reden ?? "geen_resultaat"),
+      ...(r.meta?.objecten ? { objecten: r.meta.objecten } : {}),
     })
   }
 

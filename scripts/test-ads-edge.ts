@@ -36,6 +36,9 @@ const cfg = {
   adsetTargetingOverride: undefined as unknown,
   campaignSpendCap: {} as Record<string, unknown>,
   adsetTargeting: {} as Record<string, unknown>,
+  deleteUnconfirmedIds: [] as string[], // Meta-IDs waarvoor de verwijdering NIET wordt bevestigd (HTTP 200 zonder success)
+  deletedIds: [] as string[], // IDs die Meta na een bevestigde verwijdering als verwijderd behandelt (pauzeren faalt)
+  deletionRecordFails: 0, // aantal mislukte aanroepen van ads_record_meta_deletion
 }
 function resetCfg() {
   cfg.registryInsertFails = 0
@@ -51,6 +54,9 @@ function resetCfg() {
   cfg.adsetTargetingOverride = undefined
   cfg.campaignSpendCap = {}
   cfg.adsetTargeting = {}
+  cfg.deleteUnconfirmedIds = []
+  cfg.deletedIds = []
+  cfg.deletionRecordFails = 0
 }
 
 function json(body: unknown, status = 200): Response {
@@ -152,6 +158,17 @@ function rpcHandle(name: string, args: Row): Response {
     if (flag.active) return "killswitch_actief"
     return null
   }
+  if (name === "ads_record_meta_deletion") {
+    if (cfg.deletionRecordFails > 0) {
+      cfg.deletionRecordFails--
+      return fail("mock: schrijffout register")
+    }
+    const r = db.ads_meta_objecten.find((x) => x.meta_campaign_id === args.p_meta_campaign_id && x.user_id === args.p_user_id)
+    if (!r) return fail("register_onbekend")
+    if (args.p_bevestigd) r.verwijderd_bevestigd_at = r.verwijderd_bevestigd_at ?? new Date().toISOString()
+    r.verwijder_uitkomsten = args.p_uitkomsten
+    return json(1)
+  }
   if (name === "ads_approve_campaign") {
     const err = assertOff(args.p_user_id)
     if (err) return fail(err)
@@ -228,8 +245,15 @@ async function metaHandle(url: URL, method: string, bodyText: string, headers: H
   if (method === "POST" && /^\/act_\d+\/ads$/.test(path)) return json({ id: "AD1" })
   const idMatch = path.match(/^\/([^/]+)$/)
   if (method === "POST" && idMatch) {
+    const id = decodeURIComponent(idMatch[1])
     const params = new URLSearchParams(bodyText)
-    if (params.get("status") === "DELETED") return json(cfg.deleteResponse.body, cfg.deleteResponse.status)
+    if (params.get("status") === "DELETED") {
+      if (cfg.deleteUnconfirmedIds.includes(id)) return json({}, 200) // HTTP 200 zonder success: niet bevestigd
+      if (cfg.deleteResponse.status === 200 && (cfg.deleteResponse.body as any)?.success === true) cfg.deletedIds.push(id)
+      return json(cfg.deleteResponse.body, cfg.deleteResponse.status)
+    }
+    // Meta weigert pauzeren van een object dat al verwijderd is.
+    if (cfg.deletedIds.includes(id)) return json({ error: { code: 100, message: "Object does not exist" } }, 400)
     return json({ success: true })
   }
   if (method === "GET" && idMatch) {
@@ -597,7 +621,7 @@ cfg.deleteResponse = { status: 200, body: {} }
   check("opruim O2: campagne krijgt handmatige_controle_nodig", c.meta_error === "handmatige_controle_nodig" && c.status === "mislukt", JSON.stringify({ s: c.status, e: c.meta_error }))
   check("opruim O2: Meta-ID blijft staan", c.meta_campaign_id === "M-NEW")
   check("opruim O2: registratie blijft staan", db.ads_meta_objecten.some((x) => x.meta_campaign_id === "M-NEW"))
-  check("opruim O2: audit bevat niet-bevestigde verwijdering", db.ads_audit_log.some((x) => String(x.meta_error ?? "").includes("verwijdering niet bevestigd")))
+  check("opruim O2: audit bevat niet-bevestigde verwijdering", db.ads_audit_log.some((x) => String(x.meta_error ?? "").includes("niet bevestigd verwijderd")))
 }
 
 // O3: spend_cap ontbreekt én opruimen niet bevestigd -> handmatige controle, geen teruggedraaid-melding.
@@ -656,6 +680,112 @@ seedConfirm("wacht_op_goedkeuring")
   check("killswitch K3: niet-ingelogde/andere eigenaar = 401", r.status === 401, `status ${r.status}`)
   const c = db.ads_campaigns.find((x) => x.id === "cmpK")!
   check("killswitch K3: status ongewijzigd", c.status === "wacht_op_goedkeuring")
+}
+
+// ================= Verwijderde campagnes en de killswitch =================
+const pausedOn = (id: string) => cfg.metaCalls.filter((c) => c.method === "POST" && c.path === `/${id}` && c.body.includes("PAUSED")).length
+const mismatchTargeting = { age_min: 18, age_max: 65, geo_locations: { cities: [{ key: "2409" }], location_types: ["home", "recent"] }, flexible_spec: [{ interests: [{ id: "6003", name: "Koffie" }] }], targeting_automation: { advantage_audience: 0 } }
+const registerOf = (id: string) => db.ads_meta_objecten.find((x) => x.meta_campaign_id === id)
+
+// V1: bevestigde cleanup (campagne verwijderd) gevolgd door de killswitch -> volledig succes, geen PAUSED op het verwijderde ID.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 200, body: { success: true } }
+{
+  const c1 = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("verwijder V1: create meldt bevestigd teruggedraaid (502)", c1.status === 502 && String((await c1.json()).error).includes("zijn teruggedraaid"))
+  check("verwijder V1: register bewaart verwijderstatus", registerOf("M-NEW")?.verwijderd_bevestigd_at != null)
+  check("verwijder V1: register bewaart uitkomst per object", (registerOf("M-NEW")?.verwijder_uitkomsten ?? []).some((u: Row) => u.id === "M-NEW" && u.bevestigd === true))
+  cfg.metaCalls = []
+  const k = await callFn(pauseAll, {})
+  const kb = await k.json()
+  check("verwijder V1: killswitch na bevestigde verwijdering = 200 volledig", k.status === 200 && kb.volledig === true, `status ${k.status} ${JSON.stringify(kb)}`)
+  check("verwijder V1: geen PAUSED-aanroep voor het verwijderde ID", pausedOn("M-NEW") === 0, JSON.stringify(cfg.metaCalls.map((c) => c.method + " " + c.path)))
+}
+
+// V2: onbevestigde verwijdering blijft zichtbaar: de killswitch pauzeert het ID alsnog.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 200, body: {} }
+{
+  await callFn(createMeta, { campaign_id: "cmp1" })
+  check("verwijder V2: onbevestigde verwijdering wordt NIET als verwijderd gemarkeerd", registerOf("M-NEW")?.verwijderd_bevestigd_at == null)
+  cfg.metaCalls = []
+  const k = await callFn(pauseAll, {})
+  check("verwijder V2: killswitch blijft het ID aanpakken (PAUSED-poging)", pausedOn("M-NEW") === 1, JSON.stringify(cfg.metaCalls.map((c) => c.method + " " + c.path)))
+  const kb2 = await k.json()
+  check("verwijder V2: onbevestigde verwijdering blijft zichtbaar: killswitch = 502 met handmatige controle", k.status === 502 && kb2.volledig === false && (kb2.niet_bevestigd ?? []).some((m: Row) => m.reden === "handmatige_controle_nodig"), `status ${k.status} ${JSON.stringify(kb2.niet_bevestigd)}`)
+}
+
+// V3: campagne verwijderd, advertentieset niet -> handmatige controle; de campagne wordt niet overgeslagen zonder onderdelen.
+seedCreate()
+cfg.adsetTargetingOverride = { ...mismatchTargeting, age_min: 25 }
+cfg.deleteUnconfirmedIds = ["AS1"]
+cfg.deleteResponse = { status: 200, body: { success: true } }
+{
+  const c1 = await callFn(createMeta, { campaign_id: "cmp1" })
+  const b1 = await c1.json()
+  check("verwijder V3: create meldt verwijderd-maar-onderdeel-open (500)", c1.status === 500 && String(b1.error).includes("niet alle onderdelen") && String(b1.error).includes("AS1"), `${c1.status} ${b1.error}`)
+  const r = registerOf("M-NEW")
+  check("verwijder V3: campagne is in register als verwijderd", r?.verwijderd_bevestigd_at != null)
+  check("verwijder V3: onderdeel AS1 apart vastgelegd als niet verwijderd", (r?.verwijder_uitkomsten ?? []).some((u: Row) => u.id === "AS1" && u.bevestigd === false))
+  cfg.metaCalls = []
+  const k = await callFn(pauseAll, {})
+  const kb = await k.json()
+  check("verwijder V3: killswitch = onvolledig (502)", k.status === 502 && kb.volledig === false, `status ${k.status}`)
+  check("verwijder V3: killswitch toont handmatige controle met meta-id", (kb.niet_bevestigd ?? []).some((m: Row) => m.reden === "handmatige_controle_nodig" && m.meta_campaign_id === "M-NEW"), JSON.stringify(kb.niet_bevestigd))
+  check("verwijder V3: geen PAUSED op de verwijderde campagne", pausedOn("M-NEW") === 0)
+}
+
+// V4: databasefout bij het vastleggen van de verwijdering -> geen onterecht succes; killswitch ziet het ID nog.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 200, body: { success: true } }
+cfg.deletionRecordFails = 1
+{
+  const c1 = await callFn(createMeta, { campaign_id: "cmp1" })
+  const b1 = await c1.json()
+  check("verwijder V4: registerfout is geen teruggedraaid-melding (500)", c1.status === 500 && !String(b1.error).includes("zijn teruggedraaid") && String(b1.error).includes("database"), `${c1.status} ${b1.error}`)
+  check("verwijder V4: register niet als verwijderd gemarkeerd", registerOf("M-NEW")?.verwijderd_bevestigd_at == null)
+  cfg.metaCalls = []
+  const k = await callFn(pauseAll, {})
+  check("verwijder V4: killswitch probeert het ID alsnog en meldt de fout (502)", pausedOn("M-NEW") === 1 && k.status === 502, `status ${k.status}`)
+}
+
+// V5: herhaalde killswitch na een bevestigde verwijdering blijft volledig en roept Meta niet opnieuw aan.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 200, body: { success: true } }
+{
+  await callFn(createMeta, { campaign_id: "cmp1" })
+  const a = await callFn(pauseAll, {})
+  cfg.metaCalls = []
+  const b = await callFn(pauseAll, {})
+  check("verwijder V5: herhaalde killswitch = 200 volledig", a.status === 200 && b.status === 200 && (await b.json()).volledig === true)
+  check("verwijder V5: herhaalde killswitch raakt het verwijderde ID niet aan", pausedOn("M-NEW") === 0)
+}
+
+// V6: gelijktijdige killswitch-verzoeken na bevestigde verwijdering blijven veilig.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 200, body: { success: true } }
+{
+  await callFn(createMeta, { campaign_id: "cmp1" })
+  cfg.metaCalls = []
+  const [x, y] = await Promise.all([callFn(pauseAll, {}), callFn(pauseAll, {})])
+  check("verwijder V6: gelijktijdige killswitch-verzoeken = beide 200", x.status === 200 && y.status === 200, `${x.status} ${y.status}`)
+  check("verwijder V6: gelijktijdig geen PAUSED op het verwijderde ID", pausedOn("M-NEW") === 0)
+}
+
+// T9: onbevestigde targeting (ontbrekende automation en location_types) -> stoppen vóór de creative en de advertentie.
+seedCreate()
+cfg.adsetTargetingOverride = { age_min: 25, age_max: 45, geo_locations: { cities: [{ key: "2409" }] }, flexible_spec: [{ interests: [{ id: "6003", name: "Koffie" }] }] }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  check("targeting T9: onbevestigde targeting = 502", r.status === 502, `status ${r.status}`)
+  check("targeting T9: geen creative aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /adcreatives$/.test(x.path)))
+  check("targeting T9: geen advertentie aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /\/ads$/.test(x.path)))
+  check("targeting T9: afwijking benoemt location_types en targeting_automation", String(db.ads_campaigns[0].meta_error).includes("location_types") && String(db.ads_campaigns[0].meta_error).includes("targeting_automation"), String(db.ads_campaigns[0].meta_error))
 }
 
 console.log(`\n${failures === 0 ? `Alle ${passes} end-to-end tests geslaagd.` : `${failures} test(s) mislukt, ${passes} geslaagd.`}`)

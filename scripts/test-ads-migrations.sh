@@ -33,6 +33,7 @@ MIGRATIONS=(
   "$ROOT/supabase/migrations/20261222100000_ads_killswitch.sql"
   "$ROOT/supabase/migrations/20261223160000_edit_ad_proposals.sql"
   "$ROOT/supabase/migrations/20261223170000_ads_atomic_approval.sql"
+  "$ROOT/supabase/migrations/20261223180000_meta_object_verwijdering.sql"
 )
 
 echo "== Migraties (eerste keer)"
@@ -55,6 +56,9 @@ echo "== Regressietests voorstel bewerken (E1-E7)"
 
 echo "== Regressietests atomische goedkeuring (A1-A10)"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-atomic-approval-regression.sql"
+
+echo "== Regressietests verwijderstatus (R1-R7)"
+"${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-meta-deletion-regression.sql"
 
 echo "== Gelijktijdigheid goedkeuring (deadlocks)"
 bash "$ROOT/scripts/test-ads-concurrency.sh"

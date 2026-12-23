@@ -230,30 +230,52 @@ Deno.serve(async (req) => {
       return true
     }
 
-    // Opruimen in volgorde. Geeft de labels terug van objecten waarvan Meta het verwijderen NIET bevestigde.
-    const ruimOp = async (objecten: { id: string | null; label: string }[]): Promise<string[]> => {
-      const nietBevestigd: string[] = []
+    // Opruimen in volgorde. Geeft per object de uitkomst terug: alleen `bevestigd: true` als Meta de verwijdering
+    // van dit ID expliciet bevestigt (success:true). Elk object wordt los beoordeeld.
+    const ruimOp = async (objecten: { id: string | null; label: string }[]): Promise<{ id: string; label: string; bevestigd: boolean }[]> => {
+      const uitkomsten: { id: string; label: string; bevestigd: boolean }[] = []
       for (const o of objecten) {
         if (!o.id) continue
-        if (!(await cleanup(o.id, o.label))) nietBevestigd.push(o.label)
+        uitkomsten.push({ id: o.id, label: o.label, bevestigd: await cleanup(o.id, o.label) })
       }
-      return nietBevestigd
+      return uitkomsten
     }
 
-    // Mislukking afhandelen. "Teruggedraaid" wordt alleen gemeld als Meta elk verwijderen bevestigt.
-    // Anders: handmatige controle, en Meta-ID en register blijven staan zodat de noodstop ze ziet.
+    // Mislukking afhandelen. De campagne is pas verwijderd als Meta dat voor DIT campagne-ID bevestigt, en de
+    // verwijderuitkomst is in het register vastgelegd. Onderdelen worden apart gerapporteerd. Elke onzekerheid of
+    // registerfout geeft handmatige controle; het register blijft dan staan, zodat de noodstop het ziet.
     const mislukt = async (
       reden: string,
       opruimen: { id: string | null; label: string }[],
       publiekeFout: string,
       bewaarMetaId: string | null,
     ) => {
-      const nietBevestigd = await ruimOp(opruimen)
-      if (nietBevestigd.length === 0) {
+      const uitkomsten = await ruimOp(opruimen)
+      const campagneUitkomst = bewaarMetaId ? uitkomsten.find((u) => u.id === bewaarMetaId) : undefined
+      const campagneVerwijderd = campagneUitkomst?.bevestigd === true
+      const nietBevestigd = uitkomsten.filter((u) => !u.bevestigd)
+
+      // Verwijderuitkomst vastleggen in het register (alleen als de campagne bij het register hoort).
+      let registerOk = true
+      if (bewaarMetaId) {
+        const { error: recordError } = await admin.rpc("ads_record_meta_deletion", {
+          p_user_id: user.id,
+          p_meta_campaign_id: bewaarMetaId,
+          p_bevestigd: campagneVerwijderd,
+          p_uitkomsten: uitkomsten,
+        })
+        registerOk = !recordError
+        if (recordError) console.error("Verwijderuitkomst kon niet in het register worden vastgelegd.")
+      }
+
+      if (registerOk && campagneVerwijderd && nietBevestigd.length === 0) {
         await markFailed(reden)
         return jsonResponse({ error: `${publiekeFout} De objecten op Meta zijn teruggedraaid (Meta heeft het verwijderen bevestigd).` }, 502)
       }
-      const detail = `handmatige_controle_nodig (${reden}; verwijdering niet bevestigd: ${nietBevestigd.join(", ")})`
+
+      // Handmatige controle: sla de open ID's op, zodat de noodstop en de gebruiker ze zien.
+      const open = nietBevestigd.map((u) => `${u.label} (${u.id})`).join(", ")
+      const detail = `handmatige_controle_nodig (${reden}; niet bevestigd verwijderd: ${open || "geen"}${registerOk ? "" : "; registerfout"})`
       await admin
         .from("ads_campaigns")
         .update({
@@ -271,10 +293,12 @@ Deno.serve(async (req) => {
         result: "failed",
         meta_error: detail,
       })
-      return jsonResponse(
-        { error: `${publiekeFout} Het verwijderen op Meta is NIET bevestigd voor: ${nietBevestigd.join(", ")}. Er is niets als teruggedraaid gemeld; handmatige controle in Meta Ads Manager is nodig.` },
-        500,
-      )
+      const bericht = !registerOk
+        ? "De verwijdering kon niet worden vastgelegd in de database."
+        : campagneVerwijderd
+          ? `De campagne is verwijderd bevestigd, maar niet alle onderdelen. Niet bevestigd: ${open}.`
+          : `Het verwijderen op Meta is NIET bevestigd voor: ${open || "de campagne"}.`
+      return jsonResponse({ error: `${publiekeFout} ${bericht} Handmatige controle in Meta Ads Manager is nodig.` }, 500)
     }
 
     // Stap 2: campagne op Meta, PAUSED. De naam is door de gebruiker in te vullen en bewijst niets over eigendom;

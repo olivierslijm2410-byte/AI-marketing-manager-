@@ -6,6 +6,7 @@ import {
   manualCheckRows,
   orderPauseTargets,
   registryWriteOk,
+  splitRegistryRows,
   summarizeKillswitchRun,
   unresolvedCreations,
 } from "../_shared/killswitch.mjs"
@@ -32,6 +33,8 @@ interface RegistryRow {
   campaign_id: string | null
   bevestigd_gepauzeerd_at: string | null
   laatste_poging_at: string | null
+  verwijderd_bevestigd_at: string | null
+  verwijder_uitkomsten: unknown
 }
 
 interface CreationRow {
@@ -59,7 +62,7 @@ async function fetchRegistry(
     if (Date.now() >= deadlineMs) return { rows, volledig: false, ok: true }
     const { data, error } = await admin
       .from("ads_meta_objecten")
-      .select("meta_campaign_id, user_id, campaign_id, bevestigd_gepauzeerd_at, laatste_poging_at")
+      .select("meta_campaign_id, user_id, campaign_id, bevestigd_gepauzeerd_at, laatste_poging_at, verwijderd_bevestigd_at, verwijder_uitkomsten")
       .eq("user_id", userId)
       .order("meta_campaign_id")
       .range(from, from + PAGE_SIZE - 1)
@@ -137,8 +140,26 @@ Deno.serve(async (req) => {
     if (!registry.ok) {
       return jsonResponse({ error: "Kon het eigendomsregister niet ophalen. De noodstop is actief; probeer opnieuw.", killswitch_active: true }, 500)
     }
-    // Alleen rijen met de eigen user_id tellen mee (dubbele controle naast de filter in de query).
-    const targets = orderPauseTargets(registry.rows, user.id)
+    // Verdeling: bevestigd verwijderde campagnes krijgen geen PAUSED-aanroep meer; onvolledig opgeruimde
+    // campagnes blijven zichtbaar als handmatige controle. Alleen rijen van deze gebruiker tellen mee.
+    const verdeling = splitRegistryRows(registry.rows, user.id)
+    unresolved.push(...verdeling.handmatig)
+    const targets = orderPauseTargets(verdeling.doelen, user.id)
+
+    // Herbeoordeling na een mislukte of onzekere poging: is de campagne ondertussen (door cleanup) verwijderd?
+    // Retourneert null als de campagne nog niet als verwijderd geldt (dan blijft de fout zichtbaar).
+    const herbeoordeel = async (metaId: string): Promise<{ meta: { status: string; reden?: string } } | null> => {
+      const { data: row, error } = await admin
+        .from("ads_meta_objecten")
+        .select("meta_campaign_id, user_id, campaign_id, verwijderd_bevestigd_at, verwijder_uitkomsten")
+        .eq("meta_campaign_id", metaId)
+        .eq("user_id", user.id)
+        .maybeSingle()
+      if (error || !row?.verwijderd_bevestigd_at) return null
+      const beoordeling = splitRegistryRows([{ ...row, user_id: user.id }], user.id)
+      if (beoordeling.verwijderdOk.length === 1) return { meta: { status: "verwijderd" } }
+      return { meta: { status: "onbekend", reden: "handmatige_controle_nodig" } }
+    }
 
     // Stap 4: pauzeren op Meta, één retry bij een twijfelachtige time-out, daarna direct voortgang opslaan.
     const rawResults = await runWithConcurrency(
@@ -152,7 +173,13 @@ Deno.serve(async (req) => {
           .update({ laatste_poging_at: attemptAt })
           .eq("meta_campaign_id", target.metaId)
           .eq("user_id", user.id)
+          .is("verwijderd_bevestigd_at", null)
           .select("meta_campaign_id")
+        if (!attemptError && (attempted ?? []).length === 0) {
+          // Geen rij bijgewerkt: de campagne is intussen (door cleanup) verwijderd. Geen PAUSED-aanroep.
+          const verwijderd = await herbeoordeel(target.metaId)
+          if (verwijderd) return { campaignId: target.campaignId, metaId: target.metaId, ...verwijderd, dbOk: true }
+        }
         if (attemptError || !registryWriteOk(attempted)) {
           console.error("Poging kon niet worden vastgelegd; Meta niet aangeroepen")
           return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "onbekend", reden: "poging_niet_opgeslagen" }, dbOk: false }
@@ -161,6 +188,11 @@ Deno.serve(async (req) => {
         let meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
         if (meta.status === "onbekend" && RETRYABLE.has(meta.reden ?? "") && Date.now() < deadline) {
           meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
+        }
+        if (meta.status !== "bevestigd") {
+          // Een mislukte pauze kan het gevolg zijn van een gelijktijdige verwijdering: dan geen fout melden.
+          const verwijderd = await herbeoordeel(target.metaId)
+          if (verwijderd) return { campaignId: target.campaignId, metaId: target.metaId, ...verwijderd, dbOk: true }
         }
 
         let dbOk = true

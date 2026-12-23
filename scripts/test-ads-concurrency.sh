@@ -40,6 +40,7 @@ PSQL=("${PSQL_BASE[@]}" -d "$DB_NAME" -v ON_ERROR_STOP=1)
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/20261222100000_ads_killswitch.sql" >/dev/null 2>&1
 "${PSQL[@]}" -f "$ROOT/supabase/migrations/20261223160000_edit_ad_proposals.sql" >/dev/null 2>&1
 "${PSQL[@]}" -f "$APPROVAL_MIG" >/dev/null
+"${PSQL[@]}" -f "$ROOT/supabase/migrations/20261223180000_meta_object_verwijdering.sql" >/dev/null
 
 U='00000000-0000-0000-0000-0000000000cc'
 C='20000000-0000-0000-0000-0000000000cc'
@@ -92,4 +93,34 @@ if (( GOEDGEKEURD > TOKENS_GEBRUIKT )); then
   echo "FAIL: meer goedkeuringen ($GOEDGEKEURD) dan verbruikte tokens ($TOKENS_GEBRUIKT)"
   exit 1
 fi
+# ---- Race: pauzeerpoging (voorwaardelijke update) tegen verwijderbevestiging, echte gelijktijdige sessies ----
+# De pauzeerpoging mag alleen rijen raken die nog niet verwijderd zijn. De verwijderbevestiging moet altijd slagen.
+M="M-RACE"
+"${PSQL[@]}" -c "insert into public.ads_meta_objecten (meta_campaign_id, user_id, campaign_id) values ('$M', '$U', '$C') on conflict do nothing;"
+RACE_LOG="$WERKDIR/race.log"
+: > "$RACE_LOG"
+pauze_werker() {
+  for ((i = 0; i < ITERATIES; i++)); do
+    "${PSQL[@]}" -tA -c "update public.ads_meta_objecten set laatste_poging_at = now() where meta_campaign_id = '$M' and user_id = '$U' and verwijderd_bevestigd_at is null;" >/dev/null 2>>"$RACE_LOG" || true
+  done
+}
+verwijder_werker() {
+  for ((i = 0; i < ITERATIES; i++)); do
+    "${PSQL[@]}" -tA -c "select public.ads_record_meta_deletion('$U', '$M', true, '[{\"id\":\"$M\",\"label\":\"campagne\",\"bevestigd\":true}]'::jsonb);" >/dev/null 2>>"$RACE_LOG" || true
+  done
+}
+pauze_werker &
+verwijder_werker &
+wait
+RACE_DEADLOCKS=$(grep -c "deadlock detected" "$RACE_LOG" || true)
+RACE_FOUTEN=$(grep -c "ERROR" "$RACE_LOG" || true)
+VERWIJDERD=$("$BIN/psql" -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$DB_NAME" -tAc "select verwijderd_bevestigd_at is not null from public.ads_meta_objecten where meta_campaign_id = '$M';")
+echo "   race pauze/verwijderen: deadlocks $RACE_DEADLOCKS, fouten $RACE_FOUTEN, verwijderd: $VERWIJDERD"
+if [[ "$RACE_DEADLOCKS" -ne 0 || "$RACE_FOUTEN" -ne 0 ]]; then
+  echo "FAIL: fouten in de race tussen pauzeren en verwijderen"; exit 1
+fi
+if [[ "$VERWIJDERD" != "t" ]]; then
+  echo "FAIL: verwijderbevestiging niet vastgelegd na de race"; exit 1
+fi
+
 echo "== Gelijktijdigheid: geen deadlocks, consistente eindstaat"

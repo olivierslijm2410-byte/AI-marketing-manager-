@@ -84,7 +84,7 @@ test('verifyAdsetTargeting: exact overeenkomend = geen afwijkingen', () => {
 test('verifyAdsetTargeting: afwijkingen worden per veld gemeld', () => {
   const expected = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409' }, interests: [{ id: '6003', name: 'Koffie' }] })
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), age_min: 18 }, expected), ['age_min'])
-  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), geo_locations: { cities: [{ key: '999' }] } }, expected), ['locatie'])
+  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), geo_locations: { cities: [{ key: '999' }], location_types: ['home', 'recent'] } }, expected), ['locatie'])
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), flexible_spec: undefined }, expected), ['interesse_groepering'])
   assert.deepEqual(verifyAdsetTargeting(undefined, expected), ['targeting_ontbreekt'])
 })
@@ -94,7 +94,7 @@ const verwacht = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409
 const kopie = () => structuredClone(verwacht)
 
 test('regressie: juiste stad plus land US wordt geweigerd', () => {
-  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), geo_locations: { cities: [{ key: '2409' }], countries: ['US'] } }, verwacht), ['locatie'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), geo_locations: { cities: [{ key: '2409' }], countries: ['US'], location_types: ['home', 'recent'] } }, verwacht), ['locatie'])
 })
 
 test('extra regio, postcode of uitsluiting wordt geweigerd', () => {
@@ -199,4 +199,52 @@ test('validateBudgets weigert dagbudget 0, subcent, negatief en null', () => {
 test('validateBudgets weigert een dagbudget hoger dan het lifetime-budget', () => {
   assert.throws(() => validateBudgets({ lifetime: 100, daily: 100.01 }), /dagbudget_hoger_dan_lifetime/)
   assert.throws(() => validateBudgets({ lifetime: 100, daily: 150 }), /dagbudget_hoger_dan_lifetime/)
+})
+
+// ---- Fail-closed: targeting_automation en location_types moeten expliciet bevestigd zijn ----
+const metLocatie = (lt) => ({ ...kopie(), geo_locations: { cities: [{ key: '2409' }], ...(lt === undefined ? {} : { location_types: lt }) } })
+const metAuto = (auto) => {
+  const k = kopie()
+  if (auto === 'ABSENT') delete k.targeting_automation
+  else k.targeting_automation = auto
+  return k
+}
+
+test('targeting_automation: ontbrekend, null, {} en zonder advantage_audience zijn onbevestigd', () => {
+  for (const auto of ['ABSENT', null, {}, { other: 1 }]) {
+    assert.deepEqual(verifyAdsetTargeting(metAuto(auto), verwacht), ['targeting_automation'], JSON.stringify(auto))
+  }
+})
+
+test('targeting_automation: advantage_audience 0 is bevestigd, 1 is afwijkend', () => {
+  assert.deepEqual(verifyAdsetTargeting(metAuto({ advantage_audience: 0 }), verwacht), [])
+  assert.deepEqual(verifyAdsetTargeting(metAuto({ advantage_audience: 1 }), verwacht), ['targeting_automation'])
+})
+
+test('location_types: ontbrekend, null, leeg en afwijkend zijn onbevestigd', () => {
+  for (const lt of [undefined, null, [], ['home'], ['recent'], ['home', 'recent', 'travel_in']]) {
+    assert.deepEqual(verifyAdsetTargeting(metLocatie(lt), verwacht), ['location_types'], JSON.stringify(lt))
+  }
+})
+
+test('location_types: correct, ook in omgekeerde volgorde, is bevestigd', () => {
+  assert.deepEqual(verifyAdsetTargeting(metLocatie(['home', 'recent']), verwacht), [])
+  assert.deepEqual(verifyAdsetTargeting(metLocatie(['recent', 'home']), verwacht), [])
+})
+
+test('normale Meta-plaatsingsvelden blijven toegestaan', () => {
+  const plaatsingen = {
+    ...kopie(),
+    publisher_platforms: ['facebook', 'instagram'],
+    facebook_positions: ['feed', 'story'],
+    instagram_positions: ['stream'],
+    messenger_positions: [],
+    audience_network_positions: [],
+    device_platforms: ['mobile', 'desktop'],
+  }
+  assert.deepEqual(verifyAdsetTargeting(plaatsingen, verwacht), [])
+})
+
+test('niet-neutrale velden buiten de lijst blijven een afwijking', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), custom_audiences: [{ id: '1' }] }, verwacht), ['extra_regel:custom_audiences'])
 })

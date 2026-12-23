@@ -118,7 +118,8 @@ export function verifyAdsetTargeting(actual, expected) {
   const gotCities = steden.map((c) => c?.key)
   const wantCities = expected.geo_locations.cities.map((c) => c.key)
   if (geoSleutelsAfwijkend || stadSleutelsAfwijkend || !setGelijk(gotCities, wantCities)) afwijkingen.push("locatie")
-  if (geo.location_types !== undefined && !setGelijk(geo.location_types ?? [], expected.geo_locations.location_types)) {
+  // location_types is verplicht: ontbrekend, null, leeg of afwijkend = onbevestigd (volgorde maakt niet uit).
+  if (!Array.isArray(geo.location_types) || !setGelijk(geo.location_types, expected.geo_locations.location_types)) {
     afwijkingen.push("location_types")
   }
 
@@ -136,10 +137,13 @@ export function verifyAdsetTargeting(actual, expected) {
   }
 
   // Targeting-automatisering: Advantage+ mag de doelgroep niet verbreden.
+  // Verplicht en expliciet: ontbrekend, null, {} of zonder advantage_audience = onbevestigd; alleen 0 is toegestaan.
   const auto = actual.targeting_automation
-  if (auto !== undefined && auto !== null) {
+  if (!auto || typeof auto !== "object" || Array.isArray(auto)) {
+    afwijkingen.push("targeting_automation")
+  } else {
     const andere = Object.keys(auto).some((k) => k !== "advantage_audience" && !isLeeg(auto[k]))
-    if (andere || (auto.advantage_audience ?? 0) !== 0) afwijkingen.push("targeting_automation")
+    if (andere || auto.advantage_audience !== 0) afwijkingen.push("targeting_automation")
   }
 
   // Talen: we beperken niet op taal; een gezette taalselectie is een ongewenste afwijking.

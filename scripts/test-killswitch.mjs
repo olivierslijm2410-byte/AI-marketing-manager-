@@ -5,6 +5,10 @@ import * as metaAds from "../supabase/functions/_shared/meta-ads.mjs"
 import {
   approvalRequestFromStatus,
   buildKillswitchAuditRows,
+  campaignUpdateOk,
+  creationFailureOutcome,
+  manualCheckRows,
+  registryWriteOk,
   isKillswitchActive,
   isKillswitchBlockMessage,
   orderPauseTargets,
@@ -216,6 +220,60 @@ check("goedkeuring: andere fout is geen killswitch-fout", !isKillswitchBlockMess
   check("audit: databasefout is nooit 'success'", dbFail[0].result === "failed" && dbFail[0].action === "mislukt")
   const empty = buildKillswitchAuditRows({ userId: USER, results: [], volledig: true, doelen: 0 })
   check("audit: nul campagnes geeft toch een samenvattingsregel", empty.length === 1 && empty[0].action === "kill_switch")
+}
+
+// ---------- Ronde 3, scenario 1: retry-volgorde. Falende campagnes verdringen andere niet ----------
+{
+  // Vier doelen; M-1 en M-2 falen altijd. Elke run kan er maar twee aanpakken (tijdbudget).
+  const failing = new Set(["M-1", "M-2"])
+  const rows = ["M-1", "M-2", "M-3", "M-4", "M-5", "M-6"].map((id) => ({
+    user_id: USER, meta_campaign_id: id, campaign_id: null, bevestigd_gepauzeerd_at: null, laatste_poging_at: null,
+  }))
+  const confirmedOrder = []
+  for (let run = 1; run <= 3; run++) {
+    const order = orderPauseTargets(rows, USER).slice(0, 2)
+    for (const t of order) {
+      const row = rows.find((r) => r.meta_campaign_id === t.metaId)
+      row.laatste_poging_at = new Date(Date.UTC(2026, 11, 22, 10, run, rows.indexOf(row))).toISOString()
+      if (!failing.has(t.metaId)) {
+        row.bevestigd_gepauzeerd_at = row.laatste_poging_at
+        confirmedOrder.push(t.metaId)
+      }
+    }
+    if (run === 1) check("retry-volgorde: run 1 begint bij M-1 en M-2", order.map((t) => t.metaId).join() === "M-1,M-2", order.map((t) => t.metaId).join())
+    if (run === 2) check("retry-volgorde: run 2 kiest de nog niet geprobeerde M-3/M-4 vóór de falende", order.map((t) => t.metaId).join() === "M-3,M-4", order.map((t) => t.metaId).join())
+  }
+  check("retry-volgorde: alle niet-falende campagnes zijn na 3 runs bereikt", ["M-3", "M-4", "M-5", "M-6"].every((id) => confirmedOrder.includes(id)), confirmedOrder.join())
+  check("retry-volgorde: falende campagnes verdringen de rest niet meer", !confirmedOrder.some((id) => failing.has(id)))
+}
+
+// ---------- Ronde 3, scenario 2: geen onterechte 'teruggedraaid'-melding ----------
+{
+  const failed = creationFailureOutcome({ cleanedUp: false })
+  check("terugdraaien: mislukte verwijdering wordt NIET als teruggedraaid gemeld", failed.status !== "teruggedraaid", JSON.stringify(failed))
+  check("terugdraaien: mislukte verwijdering vraagt handmatige controle", failed.handmatig === true && failed.metaError === "handmatige_controle_nodig")
+  check("terugdraaien: nooit volledig succes", failed.volledigSucces === false)
+  const ok = creationFailureOutcome({ cleanedUp: true })
+  check("terugdraaien: geslaagde verwijdering wordt wel als teruggedraaid gemeld", ok.status === "teruggedraaid" && ok.handmatig === false)
+  // Een campagne die handmatige controle vraagt, houdt de noodstop onvolledig.
+  const manual = manualCheckRows([{ id: "c-manual", meta_error: "handmatige_controle_nodig" }, { id: "c-ok", meta_error: "eigendom_niet_vastgelegd" }])
+  check("terugdraaien: handmatige controle telt mee als onopgelost", manual.length === 1 && manual[0].campaignId === "c-manual")
+  const s = summarizeKillswitchRun({ results: [bevestigd("M-1", "a")], unresolved: manual })
+  check("terugdraaien: noodstop is niet volledig zolang handmatige controle openstaat", s.volledig === false)
+}
+
+// ---------- Ronde 3, scenario 3: database-updates worden gecontroleerd ----------
+{
+  check("db: fout bij update = niet ok", campaignUpdateOk({ error: { message: "x" }, updatedCount: 0, statusAfter: null }) === false)
+  check("db: precies één rij bijgewerkt = ok", campaignUpdateOk({ error: null, updatedCount: 1, statusAfter: "gepauzeerd" }) === true)
+  check("db: geen rij bijgewerkt terwijl de campagne nog pauzeerbaar is = NIET ok", campaignUpdateOk({ error: null, updatedCount: 0, statusAfter: "goedgekeurd" }) === false)
+  check("db: geen rij bijgewerkt, campagne in andere status (afgerond) = ok", campaignUpdateOk({ error: null, updatedCount: 0, statusAfter: "afgerond" }) === true)
+  check("db: meer dan één rij = NIET ok", campaignUpdateOk({ error: null, updatedCount: 2, statusAfter: null }) === false)
+  check("db: registerupdate zonder teruggekomen rij = NIET ok", registryWriteOk([]) === false && registryWriteOk(null) === false)
+  check("db: registerupdate met één rij = ok", registryWriteOk([{ meta_campaign_id: "M-1" }]) === true)
+  // Voortgang niet opgeslagen: bevestigd op Meta, maar dbOk false -> geen succes gerapporteerd.
+  const s = summarizeKillswitchRun({ results: [{ campaignId: "a", metaId: "M-1", meta: { status: "bevestigd", reden: null }, dbOk: false }] })
+  check("db: niet opgeslagen voortgang levert GEEN volledig succes", s.volledig === false && s.paused.length === 0)
 }
 
 // ---------- F4 migratiegeschiedenis: runner verwijst naar bestaande bestanden met nieuwe versies ----------

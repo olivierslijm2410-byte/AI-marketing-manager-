@@ -2,7 +2,10 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import {
   buildKillswitchAuditRows,
+  campaignUpdateOk,
+  manualCheckRows,
   orderPauseTargets,
+  registryWriteOk,
   summarizeKillswitchRun,
   unresolvedCreations,
 } from "../_shared/killswitch.mjs"
@@ -28,6 +31,7 @@ interface RegistryRow {
   user_id: string
   campaign_id: string | null
   bevestigd_gepauzeerd_at: string | null
+  laatste_poging_at: string | null
 }
 
 interface CreationRow {
@@ -55,7 +59,7 @@ async function fetchRegistry(
     if (Date.now() >= deadlineMs) return { rows, volledig: false, ok: true }
     const { data, error } = await admin
       .from("ads_meta_objecten")
-      .select("meta_campaign_id, user_id, campaign_id, bevestigd_gepauzeerd_at")
+      .select("meta_campaign_id, user_id, campaign_id, bevestigd_gepauzeerd_at, laatste_poging_at")
       .eq("user_id", userId)
       .order("meta_campaign_id")
       .range(from, from + PAGE_SIZE - 1)
@@ -114,7 +118,19 @@ Deno.serve(async (req) => {
     if (creationError) {
       return jsonResponse({ error: "Kon lopende creaties niet controleren. De noodstop is actief; probeer opnieuw.", killswitch_active: true }, 500)
     }
-    const unresolved = unresolvedCreations((creations ?? []) as CreationRow[])
+    // Creaties die handmatige controle vragen (teruggedraaid mislukt) blijven onopgelost tot iemand ze controleert.
+    const { data: manualRows, error: manualError } = await admin
+      .from("ads_campaigns")
+      .select("id, meta_error")
+      .eq("user_id", user.id)
+      .eq("meta_error", "handmatige_controle_nodig")
+    if (manualError) {
+      return jsonResponse({ error: "Kon creaties niet controleren. De noodstop is actief; probeer opnieuw.", killswitch_active: true }, 500)
+    }
+    const unresolved = [
+      ...unresolvedCreations((creations ?? []) as CreationRow[]),
+      ...manualCheckRows((manualRows ?? []) as { id: string; meta_error: string }[]),
+    ]
 
     // Stap 3: eigendomsregister van deze gebruiker (server-side; geen naamscan).
     const registry = await fetchRegistry(admin, user.id, deadline)
@@ -129,6 +145,19 @@ Deno.serve(async (req) => {
       targets,
       CONCURRENCY,
       async (target: { campaignId: string | null; metaId: string }) => {
+        // Stap 4a: poging DUURZAAM vastleggen vóór de Meta-aanroep. Lukt dat niet, dan roepen we Meta niet aan.
+        const attemptAt = new Date().toISOString()
+        const { data: attempted, error: attemptError } = await admin
+          .from("ads_meta_objecten")
+          .update({ laatste_poging_at: attemptAt })
+          .eq("meta_campaign_id", target.metaId)
+          .eq("user_id", user.id)
+          .select("meta_campaign_id")
+        if (attemptError || !registryWriteOk(attempted)) {
+          console.error("Poging kon niet worden vastgelegd; Meta niet aangeroepen")
+          return { campaignId: target.campaignId, metaId: target.metaId, meta: { status: "onbekend", reden: "poging_niet_opgeslagen" }, dbOk: false }
+        }
+
         let meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
         if (meta.status === "onbekend" && RETRYABLE.has(meta.reden ?? "") && Date.now() < deadline) {
           meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
@@ -136,25 +165,39 @@ Deno.serve(async (req) => {
 
         let dbOk = true
         if (meta.status === "bevestigd") {
-          // Lokale status: alleen pauzeerbare of al gepauzeerde campagnes. Andere statussen blijven ongemoeid.
+          // Stap 4b: lokale status. Controleer dat de verwachte rij is bijgewerkt, anders geen succes.
           if (target.campaignId) {
-            const { error } = await admin
+            const { data: updated, error } = await admin
               .from("ads_campaigns")
               .update({ status: "gepauzeerd", updated_at: new Date().toISOString() })
               .eq("id", target.campaignId)
               .eq("user_id", user.id)
               .in("status", [...PAUSABLE_STATUSES, "gepauzeerd"])
               .select("id")
-            dbOk = !error
-            if (error) console.error("Kon campagnestatus niet bijwerken na Meta-pauzering")
+            let statusAfter: string | undefined
+            if (!error && (updated ?? []).length === 0) {
+              const { data: current } = await admin
+                .from("ads_campaigns")
+                .select("status")
+                .eq("id", target.campaignId)
+                .eq("user_id", user.id)
+                .maybeSingle()
+              statusAfter = current?.status
+            }
+            dbOk = campaignUpdateOk({ error, updatedCount: (updated ?? []).length, statusAfter })
+            if (!dbOk) console.error("Campagnestatus niet (correct) bijgewerkt na Meta-pauzering")
           }
-          // Voortgang in het register: deze campagne hoeft een retry niet opnieuw te controleren.
-          const { error: progressError } = await admin
+          // Stap 4c: voortgang in het register. Pas als die is opgeslagen telt de campagne als klaar.
+          const { data: progress, error: progressError } = await admin
             .from("ads_meta_objecten")
             .update({ bevestigd_gepauzeerd_at: new Date().toISOString() })
             .eq("meta_campaign_id", target.metaId)
             .eq("user_id", user.id)
-          if (progressError) console.error("Voortgang in register kon niet worden opgeslagen")
+            .select("meta_campaign_id")
+          if (progressError || !registryWriteOk(progress)) {
+            dbOk = false
+            console.error("Voortgang in register is niet (correct) opgeslagen")
+          }
         }
         return { campaignId: target.campaignId, metaId: target.metaId, meta, dbOk }
       },

@@ -12,6 +12,7 @@
 -- - Eigendom: ads_meta_objecten registreert welk Meta-campagne-ID bij welke gebruiker hoort.
 --   De noodstop pauzeert alleen IDs uit dit register voor de ingelogde gebruiker. Een naam op Meta
 --   is nooit eigendomsbewijs. Alleen de service role schrijft; geen enkele clientrol heeft toegang.
+-- - Retry-volgorde: laatste_poging_at wordt vóór elke Meta-aanroep vastgelegd; nog niet geprobeerde campagnes gaan voor.
 -- - Voortgang: bevestigd_gepauzeerd_at per Meta-campagne. Een retry slaat bevestigde campagnes
 --   over (of zet ze achteraan), en wordt gereset bij een nieuwe activering van de noodstop.
 -- - Alleen de service role mag schrijven; de gebruiker mag alleen de eigen vlag lezen.
@@ -48,6 +49,7 @@ create table if not exists public.ads_meta_objecten (
   user_id uuid not null references auth.users (id) on delete cascade,
   campaign_id uuid references public.ads_campaigns (id) on delete set null,
   bevestigd_gepauzeerd_at timestamptz,
+  laatste_poging_at timestamptz,
   created_at timestamptz not null default now()
 );
 

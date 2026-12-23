@@ -24,18 +24,54 @@ export async function isKillswitchActive(supabaseAdmin, userId) {
 }
 
 // Bepaalt de pauzeervolgorde uit het register. Alleen rijen van deze gebruiker tellen mee.
-// Onbevestigde doelen komen eerst, zodat een run die op de tijd stuit de rest niet steeds overslaat.
+// Volgorde: (1) nog niet bevestigde doelen; (2) binnen die groep nooit-geprobeerd eerst, daarna de
+// langst geleden geprobeerde. Een campagne die faalt, krijgt zo een latere plek: de volgende run
+// begint bij campagnes die nog geen kans kregen, en verdringt ze niet.
 export function orderPauseTargets(rows, userId) {
+  const triedAt = (r) => (r.laatste_poging_at ? new Date(r.laatste_poging_at).getTime() : -Infinity)
   return (rows ?? [])
     .filter((r) => r && r.user_id === userId && typeof r.meta_campaign_id === "string" && r.meta_campaign_id.length > 0)
     .sort((a, b) => {
       const aDone = a.bevestigd_gepauzeerd_at ? 1 : 0
       const bDone = b.bevestigd_gepauzeerd_at ? 1 : 0
       if (aDone !== bDone) return aDone - bDone
+      const aTried = triedAt(a)
+      const bTried = triedAt(b)
+      if (aTried !== bTried) return aTried < bTried ? -1 : 1
       if (a.meta_campaign_id === b.meta_campaign_id) return 0
       return a.meta_campaign_id < b.meta_campaign_id ? -1 : 1
     })
     .map((r) => ({ metaId: r.meta_campaign_id, campaignId: r.campaign_id ?? null }))
+}
+
+// Controleert een lokale update: het verwachte aantal rijen moet teruggekomen zijn.
+// Zonder fout en zonder rijen is alleen OK als de campagne al in een status staat die niet bijgewerkt hoeft te worden.
+export function campaignUpdateOk({ error, updatedCount, statusAfter }) {
+  if (error) return false
+  if (updatedCount === 1) return true
+  if (updatedCount === 0) return !PAUSE_STATUSES_LOCAL.includes(statusAfter ?? "")
+  return false
+}
+const PAUSE_STATUSES_LOCAL = ["wacht_op_goedkeuring", "goedgekeurd", "actief", "gepauzeerd"]
+
+// Controleert een registerupdate (voortgang en poging): precies één rij moet zijn bijgewerkt.
+export function registryWriteOk(rows) {
+  return Array.isArray(rows) && rows.length === 1
+}
+
+// Uitkomst als de registratie van een Meta-campagne mislukt. Pas teruggedraaid als het verwijderen bij Meta is gelukt.
+// Anders is de status onbekend en is handmatige controle nodig; dan is de noodstop nooit volledig.
+export function creationFailureOutcome({ cleanedUp }) {
+  return cleanedUp
+    ? { status: "teruggedraaid", metaError: "eigendom_niet_vastgelegd", handmatig: false, volledigSucces: false }
+    : { status: "handmatige_controle_nodig", metaError: "handmatige_controle_nodig", handmatig: true, volledigSucces: false }
+}
+
+// Campagnes waarvoor een creatie handmatige controle vraagt. Die tellen mee als onopgelost in de noodstop.
+export function manualCheckRows(rows) {
+  return (rows ?? [])
+    .filter((r) => r && r.meta_error === "handmatige_controle_nodig")
+    .map((r) => ({ campaignId: r.id, reden: "handmatige_controle_nodig" }))
 }
 
 // results: [{ campaignId, metaId, meta: { status, reden } | null, dbOk }]

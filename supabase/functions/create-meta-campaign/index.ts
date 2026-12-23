@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
 import { metaCodeText, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
+import { creationFailureOutcome } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -180,10 +181,15 @@ Deno.serve(async (req) => {
     }
 
     // Opruimen van objecten die al op Meta bestaan (alleen code-gebaseerde logging).
-    const cleanup = async (objectId: string | null, label: string) => {
-      if (!objectId) return
+    // Geeft true terug als het object zeker verwijderd is (of niet bestond).
+    const cleanup = async (objectId: string | null, label: string): Promise<boolean> => {
+      if (!objectId) return true
       const res = await metaRequest({ method: "POST", path: `/${encodeURIComponent(objectId)}`, params: { status: "DELETED" }, token })
-      if (res.kind !== "ok") console.error(`Opruimen van ${label} mislukt; handmatige controle in Meta Ads Manager nodig.`)
+      if (res.kind !== "ok") {
+        console.error(`Opruimen van ${label} mislukt; handmatige controle in Meta Ads Manager nodig.`)
+        return false
+      }
+      return true
     }
 
     // Stap 2: campagne op Meta, PAUSED. De naam is door de gebruiker in te vullen en bewijst niets over eigendom;
@@ -219,10 +225,34 @@ Deno.serve(async (req) => {
       registered = !registerError
     }
     if (!registered) {
-      console.error("Meta-campagne aangemaakt, maar eigendom kon niet worden vastgelegd; campagne wordt verwijderd.")
-      await cleanup(metaCampaignId, "campagne (niet geregistreerd)")
-      await markFailed("eigendom_niet_vastgelegd")
-      return jsonResponse({ error: "Campagne kon niet veilig worden vastgelegd en is teruggedraaid. Probeer opnieuw." }, 500)
+      console.error("Meta-campagne aangemaakt, maar eigendom kon niet worden vastgelegd; verwijderen bij Meta wordt geprobeerd.")
+      const cleanedUp = await cleanup(metaCampaignId, "campagne (niet geregistreerd)")
+      const outcome = creationFailureOutcome({ cleanedUp })
+      if (outcome.status === "teruggedraaid") {
+        await markFailed(outcome.metaError)
+        return jsonResponse({ error: "Campagne kon niet veilig worden vastgelegd en is teruggedraaid. Probeer opnieuw." }, 500)
+      }
+      // Niet teruggedraaid: het Meta-ID vastleggen op de campagne, zodat handmatige controle en de noodstop het zien.
+      // De noodstop meldt geen volledig succes zolang deze campagne handmatige controle vraagt.
+      await admin
+        .from("ads_campaigns")
+        .update({ meta_campaign_id: metaCampaignId, status: "mislukt", meta_error: outcome.metaError, updated_at: new Date().toISOString() })
+        .eq("id", campaign.id)
+        .eq("user_id", user.id)
+      await admin.from("ads_audit_log").insert({
+        user_id: user.id,
+        ads_campaign_id: campaign.id,
+        action: "mislukt",
+        new_value: { meta_campaign_id: metaCampaignId },
+        result: "failed",
+        meta_error: outcome.metaError,
+      })
+      return jsonResponse(
+        {
+          error: `Meta-campagne ${metaCampaignId} is aangemaakt, maar kon niet worden vastgelegd of teruggedraaid. Handmatige controle in Meta Ads Manager is nodig.`,
+        },
+        500,
+      )
     }
 
     // Stap 2b: Meta-ID DIRECT opslaan. Zo blijft een latere fout herstelbaar via de noodstop.

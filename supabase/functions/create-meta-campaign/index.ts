@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
-import { markerFor, metaCodeText, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
+import { metaCodeText, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -186,13 +186,14 @@ Deno.serve(async (req) => {
       if (res.kind !== "ok") console.error(`Opruimen van ${label} mislukt; handmatige controle in Meta Ads Manager nodig.`)
     }
 
-    // Stap 2: campagne op Meta, PAUSED, met marker in de naam (herstel-anker).
+    // Stap 2: campagne op Meta, PAUSED. De naam is door de gebruiker in te vullen en bewijst niets over eigendom;
+    // eigendom wordt vastgelegd in het server-side register (ads_meta_objecten) in stap 2a.
     const { campaignObjective, optimizationGoal } = mapObjectiveToMeta(campaign.objective)
     const campaignRes = await metaRequest({
       method: "POST",
       path: `/${adAccountId}/campaigns`,
       params: formParams({
-        name: `${campaign.name} ${markerFor(user.id, campaign.id)}`,
+        name: campaign.name,
         objective: campaignObjective,
         status: "PAUSED",
         special_ad_categories: [],
@@ -208,6 +209,22 @@ Deno.serve(async (req) => {
     }
     const metaCampaignId = String(campaignRes.body.id)
 
+    // Stap 2a: eigendom vastleggen in het register, VOOR alles wat daarna kan mislukken.
+    // Lukt dat niet, dan verwijderen we de Meta-campagne: een niet-geregistreerde campagne kan de noodstop niet veilig bereiken.
+    let registered = false
+    for (let attempt = 0; attempt < 3 && !registered; attempt++) {
+      const { error: registerError } = await admin
+        .from("ads_meta_objecten")
+        .insert({ meta_campaign_id: metaCampaignId, user_id: user.id, campaign_id: campaign.id })
+      registered = !registerError
+    }
+    if (!registered) {
+      console.error("Meta-campagne aangemaakt, maar eigendom kon niet worden vastgelegd; campagne wordt verwijderd.")
+      await cleanup(metaCampaignId, "campagne (niet geregistreerd)")
+      await markFailed("eigendom_niet_vastgelegd")
+      return jsonResponse({ error: "Campagne kon niet veilig worden vastgelegd en is teruggedraaid. Probeer opnieuw." }, 500)
+    }
+
     // Stap 2b: Meta-ID DIRECT opslaan. Zo blijft een latere fout herstelbaar via de noodstop.
     const { data: stored, error: storeError } = await admin
       .from("ads_campaigns")
@@ -216,7 +233,7 @@ Deno.serve(async (req) => {
       .eq("user_id", user.id)
       .select("id")
     if (storeError || !stored || stored.length !== 1) {
-      console.error("Meta-campagne aangemaakt, maar Meta-ID kon niet worden opgeslagen; herstel via marker in de naam.")
+      console.error("Meta-campagne aangemaakt en geregistreerd, maar Meta-ID kon niet op de campagne worden opgeslagen; de noodstop pauzeert haar via het register.")
       return jsonResponse({ error: "Campagne is op Meta aangemaakt maar kon niet worden vastgelegd. Neem contact op." }, 500)
     }
 

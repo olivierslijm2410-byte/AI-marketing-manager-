@@ -5,20 +5,12 @@
 // - Het token gaat ALTIJD in de Authorization-header, nooit in een URL.
 // - De time-out dekt ook het lezen van de responsebody (niet alleen de headers).
 // - Resultaten en logs bevatten alleen numerieke foutcodes, nooit vrije Meta-tekst.
-// - Paginering gebeurt met de cursor (`after`), niet met `paging.next` (die URL kan het token bevatten).
+// - Eigendom van campagnes komt uit het server-side register, nooit uit een naam op Meta.
+// - Ongeldige JSON bij een verificatie telt nooit als bevestigd.
 
 export const META_GRAPH_BASE = "https://graph.facebook.com/v23.0"
 export const META_TIMEOUT_MS = 10_000
 const NUMERIC_CODE = /^\d{1,4}$/
-
-// Marker in de Meta-campagnenaam. Maakt campagnes terug te vinden die lokaal niet geregistreerd zijn
-// (bijv. als de database-opslag na het aanmaken op Meta mislukt).
-export function markerPrefixFor(userId) {
-  return `[ref:${userId}:`
-}
-export function markerFor(userId, campaignId) {
-  return `${markerPrefixFor(userId)}${campaignId}]`
-}
 
 export function metaCodeOf(body) {
   const code = body?.error?.code
@@ -96,33 +88,6 @@ export async function pauseOnMeta({ metaId, token, fetchImpl = fetch, graphBase 
   if (check.kind === "netwerk") return { metaId, status: "onbekend", reden: "verificatie_netwerkfout" }
   if (check.kind === "ok" && check.body?.status === "PAUSED") return { metaId, status: "bevestigd", reden: null }
   return { metaId, status: "onbekend", reden: "niet_bevestigd" }
-}
-
-// Zoekt alle Meta-campagnes van één gebruiker via de naam-marker. Paginering via de cursor.
-// Retourneert { ids, volledig, reden }. `volledig: false` betekent: niet alles is gezien.
-export async function findMetaCampaignsByMarker({ adAccountId, userId, token, fetchImpl = fetch, graphBase = META_GRAPH_BASE, timeoutMs = META_TIMEOUT_MS, maxPages = 20 }) {
-  const prefix = markerPrefixFor(userId)
-  const filtering = JSON.stringify([{ field: "name", operator: "CONTAINS", value: prefix }])
-  const ids = new Set()
-  let after = null
-
-  for (let page = 0; page < maxPages; page++) {
-    const params = { fields: "id,name", limit: "100", filtering }
-    if (after) params.after = after
-    const res = await metaRequest({ method: "GET", path: `/${adAccountId}/campaigns`, params, token, fetchImpl, graphBase, timeoutMs })
-    if (res.kind !== "ok") return { ids: [...ids], volledig: false, reden: `lijst_${res.kind}` }
-
-    for (const item of res.body?.data ?? []) {
-      // Dubbele controle aan de client: alleen campagnes met de juiste marker tellen mee.
-      if (typeof item?.name === "string" && item.name.includes(prefix) && typeof item.id === "string") ids.add(item.id)
-    }
-
-    const next = res.body?.paging?.cursors?.after
-    const hasNext = Boolean(res.body?.paging?.next)
-    if (!hasNext || !next) return { ids: [...ids], volledig: true, reden: null }
-    after = next
-  }
-  return { ids: [...ids], volledig: false, reden: "max_paginas_bereikt" }
 }
 
 // Voert worker uit voor elk item met maximaal `limit` tegelijk. Start geen nieuw werk na de deadline;

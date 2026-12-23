@@ -3,8 +3,10 @@
 //
 // Uitgangspunten:
 // - Fail-closed: ontbrekende of onleesbare vlag = ACTIEF. Alleen een expliciete `active: false` laat activeren.
-// - Lokaal gepauzeerd wordt alleen wat Meta bevestigd heeft (of wat niet op Meta bestaat).
-// - Een databasefout bij het bijwerken maakt een bevestigde Meta-pauzering NIET tot "gepauzeerd" in de UI.
+// - Eigendom: welke Meta-campagnes een gebruiker pauzeert, komt uit het server-side register
+//   (ads_meta_objecten), NIET uit de campagnenaam. De naam is door de gebruiker in te vullen.
+// - Een campagne telt pas als gepauzeerd als Meta dit bevestigt EN de database is bijgewerkt.
+// - Een run is pas volledig als er geen onbevestigde doelen en geen lopende creaties meer zijn.
 
 // Leest de vlag. Ontbrekende rij, databasefout of exception = ACTIEF.
 export async function isKillswitchActive(supabaseAdmin, userId) {
@@ -21,80 +23,117 @@ export async function isKillswitchActive(supabaseAdmin, userId) {
   }
 }
 
-// entries: [{ campaignId: string|null, metaId: string|null, meta: resultaat|null, dbOk: boolean }]
-//   - campaignId null  = campagne die op Meta gevonden is maar lokaal niet bekend (orphan)
-//   - metaId null      = lokale campagne zonder Meta-object (niets extern te pauzeren)
-//   - dbOk             = of de lokale update gelukt is (standaard true; wordt door de aanroeper gezet)
-export function planKillswitchOutcome(entries) {
-  const lokaalPauzeren = []
-  const nietBevestigd = []
+// Bepaalt de pauzeervolgorde uit het register. Alleen rijen van deze gebruiker tellen mee.
+// Onbevestigde doelen komen eerst, zodat een run die op de tijd stuit de rest niet steeds overslaat.
+export function orderPauseTargets(rows, userId) {
+  return (rows ?? [])
+    .filter((r) => r && r.user_id === userId && typeof r.meta_campaign_id === "string" && r.meta_campaign_id.length > 0)
+    .sort((a, b) => {
+      const aDone = a.bevestigd_gepauzeerd_at ? 1 : 0
+      const bDone = b.bevestigd_gepauzeerd_at ? 1 : 0
+      if (aDone !== bDone) return aDone - bDone
+      if (a.meta_campaign_id === b.meta_campaign_id) return 0
+      return a.meta_campaign_id < b.meta_campaign_id ? -1 : 1
+    })
+    .map((r) => ({ metaId: r.meta_campaign_id, campaignId: r.campaign_id ?? null }))
+}
 
-  for (const entry of entries) {
-    const bevestigd = !entry.metaId || entry.meta?.status === "bevestigd"
+// results: [{ campaignId, metaId, meta: { status, reden } | null, dbOk }]
+// unresolved: [{ campaignId, reden }]   lopende of onbekende Meta-creaties
+// extraMissing: extra meldingen (bijv. registerpaginering niet volledig)
+/**
+ * @param {{ results: any[], unresolved?: any[], extraMissing?: any[] }} input
+ */
+export function summarizeKillswitchRun({ results, unresolved = /** @type {any[]} */ ([]), extraMissing = /** @type {any[]} */ ([]) }) {
+  const paused = []
+  const confirmedMetaIds = []
+  const missing = []
 
-    if (!bevestigd) {
-      nietBevestigd.push({
-        campaignId: entry.campaignId,
-        status: entry.meta?.status ?? "onbekend",
-        reden: entry.meta?.reden ?? "geen_resultaat",
-      })
+  for (const r of results) {
+    const confirmed = r.meta?.status === "bevestigd"
+    if (confirmed) confirmedMetaIds.push(r.metaId)
+    if (confirmed && r.dbOk) {
+      if (r.campaignId) paused.push(r.campaignId)
       continue
     }
-    if (entry.campaignId) lokaalPauzeren.push(entry.campaignId)
+    missing.push({
+      campaign_id: r.campaignId ?? null,
+      meta_campaign_id: r.metaId,
+      status: confirmed ? "bevestigd" : (r.meta?.status ?? "onbekend"),
+      reden: confirmed ? "db_bijwerken_mislukt" : (r.meta?.reden ?? "geen_resultaat"),
+    })
   }
 
-  return {
-    lokaalPauzeren,
-    nietBevestigd,
-    volledig: nietBevestigd.length === 0,
+  for (const u of unresolved) {
+    missing.push({ campaign_id: u.campaignId ?? null, meta_campaign_id: null, status: "onbekend", reden: u.reden })
   }
+  missing.push(...extraMissing)
+
+  return { paused, confirmedMetaIds, missing, volledig: missing.length === 0 }
 }
 
-// Combineert de Meta-uitkomst met het resultaat van de lokale databasestap.
-// Regel: een bevestigde Meta-pauzering telt pas als gepauzeerd als de database ook is bijgewerkt.
-// Bij een databasefout tellen de bevestigde campagnes als NIET gepauzeerd (de UI mag geen status tonen die niet klopt).
-export function finalizeOutcome({ entries, toUpdate, updatedIds, dbOk, scanVolledig, scanReden }) {
-  const outcome = planKillswitchOutcome(entries)
-  const updated = new Set(updatedIds)
-  const missing = outcome.nietBevestigd.map((n) => ({ campaign_id: n.campaignId, status: n.status, reden: n.reden }))
-
-  if (!scanVolledig) missing.push({ campaign_id: null, status: "onbekend", reden: `orphan_scan_${scanReden ?? "onvolledig"}` })
-
-  for (const id of toUpdate) {
-    if (dbOk && updated.has(id)) continue
-    missing.push({ campaign_id: id, status: "bevestigd", reden: dbOk ? "lokale_status_gewijzigd" : "db_bijwerken_mislukt" })
-  }
-
-  const paused = dbOk ? [...updated] : []
-  return { paused, missing, volledig: missing.length === 0 }
-}
-
-// Auditregels. Een campagnes-regel krijgt alleen 'success' als Meta bevestigde ÉN de database bijgewerkt is.
-// Er is altijd een samenvattingsregel, ook zonder campagnes (ads_campaign_id is nullable).
-export function buildAuditRows({ userId, entries, toUpdate, updatedIds, dbOk, volledig, doelen }) {
-  const updated = new Set(updatedIds)
+// Auditregels. Elke Meta-campagne krijgt een regel met het EXTERNE Meta-ID, ook herstelde campagnes zonder lokaal ID.
+// 'success' alleen als Meta bevestigde ÉN de database bijgewerkt is. Altijd een samenvattingsregel.
+/**
+ * @param {{ userId: string, results: any[], unresolved?: any[], volledig: boolean, doelen: number }} input
+ */
+export function buildKillswitchAuditRows({ userId, results, unresolved = /** @type {any[]} */ ([]), volledig, doelen }) {
   const rows = []
-  for (const e of entries) {
-    const confirmed = !e.metaId || e.meta?.status === "bevestigd"
-    const localDone = !e.campaignId || !toUpdate.includes(e.campaignId) || (dbOk && updated.has(e.campaignId))
-    const success = confirmed && localDone && dbOk
+
+  for (const r of results) {
+    const success = r.meta?.status === "bevestigd" && r.dbOk
     rows.push({
       user_id: userId,
       approved_by_user_id: userId,
-      ads_campaign_id: e.campaignId ?? null,
+      ads_campaign_id: r.campaignId ?? null,
       action: success ? "kill_switch" : "mislukt",
-      new_value: success ? { status: e.metaId ? "PAUSED" : "lokaal_gepauzeerd" } : null,
-      meta_error: success ? null : (e.meta?.reden ?? "geen_resultaat"),
+      new_value: success ? { meta_campaign_id: r.metaId, status: "PAUSED" } : { meta_campaign_id: r.metaId },
+      meta_error: success ? null : (r.meta?.reden ?? "geen_resultaat"),
       result: success ? "success" : "failed",
     })
   }
+
+  for (const u of unresolved) {
+    rows.push({
+      user_id: userId,
+      approved_by_user_id: userId,
+      ads_campaign_id: u.campaignId ?? null,
+      action: "mislukt",
+      new_value: { status: "onbekend" },
+      meta_error: u.reden,
+      result: "failed",
+    })
+  }
+
   rows.push({
     user_id: userId,
     approved_by_user_id: userId,
     ads_campaign_id: null,
     action: "kill_switch",
     new_value: { active: true, doelen, volledig },
-    result: volledig && dbOk ? "success" : "failed",
+    meta_error: volledig ? null : "run_onvolledig",
+    result: volledig ? "success" : "failed",
   })
   return rows
+}
+
+// Lopende of onbekende Meta-creaties: een campagne die geclaimd is maar nog geen Meta-ID heeft
+// en niet in een eindstatus staat. Die kan nog op Meta verschijnen, dus de run is dan niet compleet.
+export function unresolvedCreations(rows) {
+  return (rows ?? [])
+    .filter((r) => r && r.meta_create_claimed_at && !r.meta_campaign_id && !["gepauzeerd", "mislukt"].includes(r.status))
+    .map((r) => ({ campaignId: r.id, reden: "creatie_loopt_of_onbekend" }))
+}
+
+// Goedkeuringsaanvraag mag starten vanuit 'voorstel' of vanuit een wachtende aanvraag (verbruikt of verlopen token).
+// Zo loopt een verbruikt token de flow niet permanent vast.
+export function approvalRequestFromStatus(status) {
+  if (status === "voorstel" || status === "wacht_op_goedkeuring") return status
+  return null
+}
+
+// Herkent de killswitch-fout uit een activatie-RPC.
+export function isKillswitchBlockMessage(message) {
+  const m = String(message ?? "")
+  return m.includes("killswitch_actief") || m.includes("killswitch_ontbreekt")
 }

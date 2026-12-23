@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { killUiAfterDeactivate } from '../../lib/killswitchUi'
 import { Link } from 'react-router-dom'
 import { supabase } from '../../supabaseClient'
 import { useAuth } from '../../context/useAuth'
@@ -644,6 +645,11 @@ export default function Advertenties() {
       await loadKillswitchStatus()
       return
     }
+    // Oude pauzeermelding of foutstap wissen; de knop 'Pauzeer alle advertenties' is weer vers.
+    const reset = killUiAfterDeactivate()
+    setKillStep(reset.killStep)
+    setKillError(reset.killError)
+    setKillPausedCount(reset.killPausedCount)
     setKillswitchStatus('inactief')
   }
 

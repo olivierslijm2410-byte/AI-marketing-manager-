@@ -1,11 +1,12 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
-import { buildAuditRows, finalizeOutcome, planKillswitchOutcome } from "../_shared/killswitch.mjs"
 import {
-  findMetaCampaignsByMarker,
-  pauseOnMeta,
-  runWithConcurrency,
-} from "../_shared/meta-ads.mjs"
+  buildKillswitchAuditRows,
+  orderPauseTargets,
+  summarizeKillswitchRun,
+  unresolvedCreations,
+} from "../_shared/killswitch.mjs"
+import { pauseOnMeta, runWithConcurrency } from "../_shared/meta-ads.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,15 +18,23 @@ const corsHeaders = {
 const PAUSABLE_STATUSES = ["wacht_op_goedkeuring", "goedgekeurd", "actief"]
 const PAGE_SIZE = 200
 const CONCURRENCY = 5
-// Ruim onder de wall-clock-limiet van een Edge Function. Na deze tijd start er geen nieuw Meta-werk meer;
-// de UI kan opnieuw proberen (de aanroep is idempotent).
-const TIME_BUDGET_MS = 100_000
+// Eén deadline voor het HELE verzoek (database, register en Meta). Ruim onder de wall-clock-limiet.
+// Na deze tijd start er geen nieuw werk meer; de aanroep is idempotent en de UI kan opnieuw proberen.
+const TIME_BUDGET_MS = 90_000
 const RETRYABLE = new Set(["time_out", "netwerkfout", "verificatie_time_out", "verificatie_netwerkfout"])
 
-interface CampaignRow {
+interface RegistryRow {
+  meta_campaign_id: string
+  user_id: string
+  campaign_id: string | null
+  bevestigd_gepauzeerd_at: string | null
+}
+
+interface CreationRow {
   id: string
   status: string
   meta_campaign_id: string | null
+  meta_create_claimed_at: string | null
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -35,27 +44,24 @@ function jsonResponse(body: unknown, status: number): Response {
   })
 }
 
-function chunk<T>(items: T[], size: number): T[][] {
-  const out: T[][] = []
-  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size))
-  return out
-}
-
-// Haalt alle rijen op in pagina's, zodat grote accounts niet stilletjes afgekapt worden.
-async function fetchAllCampaigns(
+// Leest het volledige register van deze gebruiker in pagina's. `volledig: false` bij de tijdslimiet.
+async function fetchRegistry(
   admin: SupabaseClient,
   userId: string,
-  apply: (q: any) => any,
-): Promise<{ rows: CampaignRow[]; ok: boolean }> {
-  const rows: CampaignRow[] = []
+  deadlineMs: number,
+): Promise<{ rows: RegistryRow[]; volledig: boolean; ok: boolean }> {
+  const rows: RegistryRow[] = []
   for (let from = 0; ; from += PAGE_SIZE) {
-    const query = apply(
-      admin.from("ads_campaigns").select("id, status, meta_campaign_id").eq("user_id", userId).order("id").range(from, from + PAGE_SIZE - 1),
-    )
-    const { data, error } = await query
-    if (error) return { rows, ok: false }
-    rows.push(...((data ?? []) as CampaignRow[]))
-    if (!data || data.length < PAGE_SIZE) return { rows, ok: true }
+    if (Date.now() >= deadlineMs) return { rows, volledig: false, ok: true }
+    const { data, error } = await admin
+      .from("ads_meta_objecten")
+      .select("meta_campaign_id, user_id, campaign_id, bevestigd_gepauzeerd_at")
+      .eq("user_id", userId)
+      .order("meta_campaign_id")
+      .range(from, from + PAGE_SIZE - 1)
+    if (error) return { rows, volledig: false, ok: false }
+    rows.push(...((data ?? []) as RegistryRow[]))
+    if (!data || data.length < PAGE_SIZE) return { rows, volledig: true, ok: true }
   }
 }
 
@@ -65,6 +71,8 @@ Deno.serve(async (req) => {
   }
 
   try {
+    const deadline = Date.now() + TIME_BUDGET_MS
+
     const authHeader = req.headers.get("Authorization")
     if (!authHeader) {
       return jsonResponse({ error: "Geen geldige sessie. Log opnieuw in." }, 401)
@@ -74,8 +82,6 @@ Deno.serve(async (req) => {
     const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY")!
     const supabaseServiceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
     const metaToken = Deno.env.get("META_ADS_SYSTEM_USER_TOKEN") ?? ""
-    const adAccountRaw = Deno.env.get("META_AD_ACCOUNT_ID") ?? ""
-    const adAccountId = adAccountRaw.startsWith("act_") ? adAccountRaw : `act_${adAccountRaw}`
 
     const supabaseAuthClient = createClient(supabaseUrl, supabaseAnonKey, {
       global: { headers: { Authorization: authHeader } },
@@ -98,98 +104,83 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Kon de noodstop niet activeren. Er is niets gepauzeerd; probeer opnieuw." }, 500)
     }
 
-    // Stap 2: alle lokale campagnes die er toe doen (paginering).
-    const withMeta = await fetchAllCampaigns(admin, user.id, (q) => q.not("meta_campaign_id", "is", null))
-    const pausable = await fetchAllCampaigns(admin, user.id, (q) => q.in("status", PAUSABLE_STATUSES))
-    if (!withMeta.ok || !pausable.ok) {
-      return jsonResponse(
-        { error: "Kon campagnes niet ophalen. De noodstop is actief; er is nog niets op Meta gepauzeerd. Probeer opnieuw.", killswitch_active: true },
-        500,
-      )
+    // Stap 2: lopende of onbekende creaties. Die kunnen nog op Meta verschijnen, dus de run is dan niet compleet.
+    const { data: creations, error: creationError } = await admin
+      .from("ads_campaigns")
+      .select("id, status, meta_campaign_id, meta_create_claimed_at")
+      .eq("user_id", user.id)
+      .not("meta_create_claimed_at", "is", null)
+      .is("meta_campaign_id", null)
+    if (creationError) {
+      return jsonResponse({ error: "Kon lopende creaties niet controleren. De noodstop is actief; probeer opnieuw.", killswitch_active: true }, 500)
     }
+    const unresolved = unresolvedCreations((creations ?? []) as CreationRow[])
 
-    const byId = new Map<string, CampaignRow>()
-    for (const row of [...withMeta.rows, ...pausable.rows]) byId.set(row.id, row)
-    const knownMetaIds = new Set([...byId.values()].map((r) => r.meta_campaign_id).filter((v): v is string => !!v))
+    // Stap 3: eigendomsregister van deze gebruiker (server-side; geen naamscan).
+    const registry = await fetchRegistry(admin, user.id, deadline)
+    if (!registry.ok) {
+      return jsonResponse({ error: "Kon het eigendomsregister niet ophalen. De noodstop is actief; probeer opnieuw.", killswitch_active: true }, 500)
+    }
+    // Alleen rijen met de eigen user_id tellen mee (dubbele controle naast de filter in de query).
+    const targets = orderPauseTargets(registry.rows, user.id)
 
-    // Stap 3: Meta-campagnes van deze gebruiker die lokaal niet bekend zijn (herstel na mislukte opslag).
-    const scan = await findMetaCampaignsByMarker({ adAccountId, userId: user.id, token: metaToken })
-    const orphanMetaIds = scan.ids.filter((id) => !knownMetaIds.has(id))
-
-    // Stap 4: alle Meta-doelen (lokaal + orphan), met één retry bij een twijfelachtige time-out.
-    const deadline = Date.now() + TIME_BUDGET_MS
-    type Target = { campaignId: string | null; metaId: string }
-    const metaTargets: Target[] = [
-      ...[...byId.values()].filter((r) => r.meta_campaign_id).map((r) => ({ campaignId: r.id, metaId: r.meta_campaign_id as string })),
-      ...orphanMetaIds.map((id) => ({ campaignId: null, metaId: id })),
-    ]
-
-    const metaResults = await runWithConcurrency(
-      metaTargets,
+    // Stap 4: pauzeren op Meta, één retry bij een twijfelachtige time-out, daarna direct voortgang opslaan.
+    const rawResults = await runWithConcurrency(
+      targets,
       CONCURRENCY,
-      async (target: Target) => {
+      async (target: { campaignId: string | null; metaId: string }) => {
         let meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
         if (meta.status === "onbekend" && RETRYABLE.has(meta.reden ?? "") && Date.now() < deadline) {
           meta = await pauseOnMeta({ metaId: target.metaId, token: metaToken })
         }
-        return { ...target, meta }
+
+        let dbOk = true
+        if (meta.status === "bevestigd") {
+          // Lokale status: alleen pauzeerbare of al gepauzeerde campagnes. Andere statussen blijven ongemoeid.
+          if (target.campaignId) {
+            const { error } = await admin
+              .from("ads_campaigns")
+              .update({ status: "gepauzeerd", updated_at: new Date().toISOString() })
+              .eq("id", target.campaignId)
+              .eq("user_id", user.id)
+              .in("status", [...PAUSABLE_STATUSES, "gepauzeerd"])
+              .select("id")
+            dbOk = !error
+            if (error) console.error("Kon campagnestatus niet bijwerken na Meta-pauzering")
+          }
+          // Voortgang in het register: deze campagne hoeft een retry niet opnieuw te controleren.
+          const { error: progressError } = await admin
+            .from("ads_meta_objecten")
+            .update({ bevestigd_gepauzeerd_at: new Date().toISOString() })
+            .eq("meta_campaign_id", target.metaId)
+            .eq("user_id", user.id)
+          if (progressError) console.error("Voortgang in register kon niet worden opgeslagen")
+        }
+        return { campaignId: target.campaignId, metaId: target.metaId, meta, dbOk }
       },
       { deadlineMs: deadline },
     )
 
-    const entries = metaResults.map((r: any, i: number) =>
+    const results = rawResults.map((r: any, i: number) =>
       r?.overgeslagen
-        ? { campaignId: metaTargets[i].campaignId, metaId: metaTargets[i].metaId, meta: { status: "onbekend", reden: "tijdslimiet_bereikt" } }
-        : { campaignId: r.campaignId, metaId: r.metaId, meta: r.meta },
+        ? { campaignId: targets[i].campaignId, metaId: targets[i].metaId, meta: { status: "onbekend", reden: "tijdslimiet_bereikt" }, dbOk: true }
+        : r,
     )
-    // Lokale campagnes zonder Meta-object: niets extern te pauzeren.
-    for (const row of byId.values()) {
-      if (!row.meta_campaign_id) entries.push({ campaignId: row.id, metaId: null, meta: null })
-    }
 
-    const outcome = planKillswitchOutcome(entries)
+    // Stap 5: samenvatting. Pas volledig als alles bevestigd is én er geen lopende creaties zijn.
+    const extraMissing: { campaign_id: string | null; meta_campaign_id: string | null; status: string; reden: string }[] = registry.volledig
+      ? []
+      : [{ campaign_id: null, meta_campaign_id: null, status: "onbekend", reden: "register_tijdslimiet" }]
+    const summary = summarizeKillswitchRun({ results, unresolved, extraMissing })
 
-    // Stap 5: lokaal bijwerken, ALLEEN voor bevestigde campagnes die een pauzeerbare status hebben.
-    const toUpdate = outcome.lokaalPauzeren.filter((id) => PAUSABLE_STATUSES.includes(byId.get(id)?.status ?? ""))
-    const updatedIds = new Set<string>()
-    let dbOk = true
-    for (const ids of chunk(toUpdate, PAGE_SIZE)) {
-      const { data, error } = await admin
-        .from("ads_campaigns")
-        .update({ status: "gepauzeerd", updated_at: new Date().toISOString() })
-        .eq("user_id", user.id)
-        .in("id", ids)
-        .in("status", PAUSABLE_STATUSES)
-        .select("id")
-      if (error) {
-        dbOk = false
-        console.error("Kon campagnestatus niet bijwerken na Meta-pauzering")
-        break
-      }
-      for (const row of data ?? []) updatedIds.add(row.id)
-    }
-
-    // Stap 6: eindresultaat. Een bevestigde Meta-pauzering telt alleen als gepauzeerd als de database ook is bijgewerkt.
-    const updatedList = [...updatedIds]
-    const result = finalizeOutcome({
-      entries,
-      toUpdate,
-      updatedIds: updatedList,
-      dbOk,
-      scanVolledig: scan.volledig,
-      scanReden: scan.reden,
-    })
-
-    // Stap 7: auditlog. Best-effort en NA de database-stap, zodat alleen echte uitkomsten worden gelogd.
+    // Stap 6: auditlog. Best-effort en NA de Meta- en database-stappen, zodat alleen echte uitkomsten worden gelogd.
     try {
-      const rows = buildAuditRows({
+      const rows = buildKillswitchAuditRows({
         userId: user.id,
-        entries,
-        toUpdate,
-        updatedIds: updatedList,
-        dbOk,
-        volledig: result.volledig,
-        doelen: metaTargets.length,
+        results,
+        unresolved,
+        volledig: summary.volledig,
+        doelen: targets.length,
       })
       const { error: auditError } = await admin.from("ads_audit_log").insert(rows)
       if (auditError) console.error("Killswitch-auditregels konden niet worden weggeschreven")
@@ -197,17 +188,15 @@ Deno.serve(async (req) => {
       console.error("Onverwachte fout bij killswitch-audit")
     }
 
-    // Respons: alleen wat lokaal daadwerkelijk gepauzeerd is, komt in campaign_ids.
-    const volledig = result.volledig
     const body = {
       killswitch_active: true,
-      campaign_ids: result.paused,
-      paused_count: result.paused.length,
-      volledig,
-      niet_bevestigd: result.missing,
-      ...(volledig ? {} : { error: "Niet alle campagnes zijn bevestigd gepauzeerd. De noodstop blijft actief; probeer opnieuw." }),
+      campaign_ids: summary.paused,
+      paused_count: summary.paused.length,
+      volledig: summary.volledig,
+      niet_bevestigd: summary.missing,
+      ...(summary.volledig ? {} : { error: "Niet alle campagnes zijn bevestigd gepauzeerd. De noodstop blijft actief; probeer opnieuw." }),
     }
-    return jsonResponse(body, volledig ? 200 : 502)
+    return jsonResponse(body, summary.volledig ? 200 : 502)
   } catch {
     // Geen details naar de client en geen onderdelen van de fout in de log.
     console.error("pause-all-ad-campaigns: onverwachte fout")

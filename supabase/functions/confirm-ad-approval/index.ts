@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { isKillswitchBlockMessage } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -156,9 +157,10 @@ Deno.serve(async (req) => {
     }
 
     // Stap 3: token ATOMISCH verbruiken. Geen rij bijgewerkt = al gebruikt door een gelijktijdig verzoek.
+    const usedAt = new Date().toISOString()
     const { data: claimed, error: claimError } = await admin
       .from("ads_audit_log")
-      .update({ approval_token_used_at: new Date().toISOString() })
+      .update({ approval_token_used_at: usedAt })
       .eq("id", auditRow.id)
       .is("approval_token_used_at", null)
       .select("id")
@@ -193,7 +195,6 @@ Deno.serve(async (req) => {
     }
 
     // Stap 4: activatie via RPC. Vlagcontrole en statuswijziging in één transactie.
-    // Geblokkeerd door de noodstop? Dan is het token al verbruikt: de gebruiker vraagt opnieuw aan zodra de noodstop uit is.
     const { error: activateError } = await admin.rpc("ads_claim_activation", {
       p_user_id: user.id,
       p_campaign_id: campaign.id,
@@ -201,8 +202,16 @@ Deno.serve(async (req) => {
       p_to_status: "goedgekeurd",
     })
     if (activateError) {
-      const msg = String(activateError.message ?? "")
-      if (msg.includes("killswitch_actief") || msg.includes("killswitch_ontbreekt")) {
+      // De activatie is niet gebeurd (de RPC is atomair), dus het token geven we weer vrij.
+      // Zo blijft de flow niet vastlopen: na het opheffen van de noodstop kan de gebruiker binnen de geldigheid opnieuw bevestigen.
+      const { error: releaseError } = await admin
+        .from("ads_audit_log")
+        .update({ approval_token_used_at: null })
+        .eq("id", auditRow.id)
+        .eq("approval_token_used_at", usedAt)
+      if (releaseError) console.error("Goedkeuringstoken kon niet worden vrijgegeven")
+
+      if (isKillswitchBlockMessage(activateError.message)) {
         return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit en vraag daarna opnieuw goedkeuring aan." }, 423)
       }
       return jsonResponse({ error: "Campagne kon niet worden goedgekeurd. Vraag een nieuwe goedkeuring aan." }, 409)

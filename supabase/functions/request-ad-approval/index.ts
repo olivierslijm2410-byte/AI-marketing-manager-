@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { approvalRequestFromStatus, isKillswitchBlockMessage } from "../_shared/killswitch.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -87,16 +88,22 @@ Deno.serve(async (req) => {
     const approvalExpiresAt = new Date(Date.now() + APPROVAL_VALIDITY_MINUTES * 60_000).toISOString()
     const proposedValue = buildProposedValueSnapshot(campaign)
 
-    // ATOMISCH: vlagcontrole en 'voorstel' -> 'wacht_op_goedkeuring' in één transactie.
+    // Een nieuwe aanvraag mag ook vanuit 'wacht_op_goedkeuring' (een verbruikt of verlopen token blokkeert
+    // de flow dan niet meer). Het oude token blijft ongebruikt staan en verloopt vanzelf.
+    const fromStatus = approvalRequestFromStatus(campaign.status)
+    if (!fromStatus) {
+      return jsonResponse({ error: "Campagne staat niet klaar voor een goedkeuringsaanvraag." }, 400)
+    }
+
+    // ATOMISCH: vlagcontrole en statusovergang in één transactie.
     const { error: claimError } = await admin.rpc("ads_claim_activation", {
       p_user_id: user.id,
       p_campaign_id: campaign.id,
-      p_from_status: "voorstel",
+      p_from_status: fromStatus,
       p_to_status: "wacht_op_goedkeuring",
     })
     if (claimError) {
-      const msg = String(claimError.message ?? "")
-      if (msg.includes("killswitch_actief") || msg.includes("killswitch_ontbreekt")) {
+      if (isKillswitchBlockMessage(claimError.message)) {
         return jsonResponse({ error: "De noodstop is actief. Schakel deze eerst uit om een goedkeuring aan te vragen." }, 423)
       }
       return jsonResponse({ error: "Campagne staat niet (meer) klaar voor een goedkeuringsaanvraag." }, 400)

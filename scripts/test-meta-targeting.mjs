@@ -10,6 +10,7 @@ import {
   buildAdsetTargeting,
   verifyAdsetTargeting,
   budgetToCents,
+  validateBudgets,
   verifySpendCap,
 } from '../supabase/functions/_shared/meta-targeting.mjs'
 
@@ -62,7 +63,8 @@ test('resolveTargeting gooit bij een onbekende locatie of interesse', async () =
 test('buildAdsetTargeting zet stad, leeftijd en interesses; geen vast land', () => {
   const resolved = { geo: { key: '2409', name: 'Utrecht' }, interests: [{ id: '6003', name: 'Koffie' }] }
   const t = buildAdsetTargeting(parseTargeting(geldig), resolved)
-  assert.deepEqual(t.geo_locations, { cities: [{ key: '2409' }] })
+  assert.deepEqual(t.geo_locations, { cities: [{ key: '2409' }], location_types: ['home', 'recent'] })
+  assert.deepEqual(t.targeting_automation, { advantage_audience: 0 })
   assert.equal(t.age_min, 25)
   assert.equal(t.age_max, 45)
   assert.deepEqual(t.flexible_spec, [{ interests: [{ id: '6003', name: 'Koffie' }] }])
@@ -83,7 +85,7 @@ test('verifyAdsetTargeting: afwijkingen worden per veld gemeld', () => {
   const expected = buildAdsetTargeting(parseTargeting(geldig), { geo: { key: '2409' }, interests: [{ id: '6003', name: 'Koffie' }] })
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), age_min: 18 }, expected), ['age_min'])
   assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), geo_locations: { cities: [{ key: '999' }] } }, expected), ['locatie'])
-  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), flexible_spec: undefined }, expected), ['interesses'])
+  assert.deepEqual(verifyAdsetTargeting({ ...structuredClone(expected), flexible_spec: undefined }, expected), ['interesse_groepering'])
   assert.deepEqual(verifyAdsetTargeting(undefined, expected), ['targeting_ontbreekt'])
 })
 
@@ -112,7 +114,7 @@ test('extra interesse of extra criterium in een interessespecificatie wordt gewe
   const meerInteresse = { ...kopie(), flexible_spec: [{ interests: [{ id: '6003' }, { id: '999' }] }] }
   assert.deepEqual(verifyAdsetTargeting(meerInteresse, verwacht), ['interesses'])
   const andereSpec = { ...kopie(), flexible_spec: [{ interests: [{ id: '6003' }], behaviors: [{ id: '7' }] }] }
-  assert.deepEqual(verifyAdsetTargeting(andereSpec, verwacht), ['interesses'])
+  assert.deepEqual(verifyAdsetTargeting(andereSpec, verwacht), ['interesse_groepering'])
 })
 
 test('standaard Meta-velden die niet versmallen geven geen afwijking', () => {
@@ -149,4 +151,52 @@ test('verifySpendCap weigert ontbrekende, null, nul en negatieve cap', () => {
   assert.equal(verifySpendCap('0', 10000), false, 'nul als tekst')
   assert.equal(verifySpendCap(-10000, 10000), false, 'negatief')
   assert.equal(verifySpendCap('', 10000), false, 'leeg')
+})
+
+// ---- Targeting-automatisering, stadsradius, location_types, locales en groepering ----
+test('targeting_automation: Advantage+ verbreding wordt geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), targeting_automation: { advantage_audience: 1 } }, verwacht), ['targeting_automation'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), targeting_automation: { advantage_audience: 0, extra: 1 } }, verwacht), ['targeting_automation'])
+})
+
+test('stadsradius op de stad wordt geweigerd', () => {
+  const met = { ...kopie(), geo_locations: { cities: [{ key: '2409', radius: 50, distance_unit: 'kilometer' }], location_types: ['home', 'recent'] } }
+  assert.deepEqual(verifyAdsetTargeting(met, verwacht), ['locatie'])
+})
+
+test('location_types die afwijken van home+recent worden geweigerd', () => {
+  const alleenHome = { ...kopie(), geo_locations: { cities: [{ key: '2409' }], location_types: ['home'] } }
+  assert.deepEqual(verifyAdsetTargeting(alleenHome, verwacht), ['location_types'])
+})
+
+test('locales die gezet zijn worden geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), locales: [24] }, verwacht), ['locales'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), locales: [] }, verwacht), [], 'lege lijst is geen afwijking')
+})
+
+test('twee interessegroepen (AND in plaats van OR) worden geweigerd', () => {
+  const twee = { ...kopie(), flexible_spec: [{ interests: [{ id: '6003' }] }, { interests: [{ id: '6003' }] }] }
+  assert.deepEqual(verifyAdsetTargeting(twee, verwacht), ['interesse_groepering'])
+})
+
+test('beschrijvende stadsvelden van Meta (naam, regio) zijn geen afwijking', () => {
+  const beschrijvend = { ...kopie(), geo_locations: { cities: [{ key: '2409', name: 'Utrecht', region: 'Utrecht', country: 'NL' }], location_types: ['home', 'recent'] } }
+  assert.deepEqual(verifyAdsetTargeting(beschrijvend, verwacht), [])
+})
+
+// ---- Dagbudget: positieve centen en niet hoger dan lifetime ----
+test('validateBudgets accepteert een dagbudget tot en met het lifetime-budget', () => {
+  assert.deepEqual(validateBudgets({ lifetime: 100, daily: 10 }), { lifetimeCents: 10000, dailyCents: 1000 })
+  assert.deepEqual(validateBudgets({ lifetime: 100, daily: 100 }), { lifetimeCents: 10000, dailyCents: 10000 })
+})
+
+test('validateBudgets weigert dagbudget 0, subcent, negatief en null', () => {
+  for (const daily of [0, -1, 5.005, null, undefined]) {
+    assert.throws(() => validateBudgets({ lifetime: 100, daily }), /ongeldig_budget/, `dagbudget ${String(daily)}`)
+  }
+})
+
+test('validateBudgets weigert een dagbudget hoger dan het lifetime-budget', () => {
+  assert.throws(() => validateBudgets({ lifetime: 100, daily: 100.01 }), /dagbudget_hoger_dan_lifetime/)
+  assert.throws(() => validateBudgets({ lifetime: 100, daily: 150 }), /dagbudget_hoger_dan_lifetime/)
 })

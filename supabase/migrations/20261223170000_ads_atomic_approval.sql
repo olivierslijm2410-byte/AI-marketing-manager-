@@ -113,9 +113,9 @@ declare
   a public.ads_audit_log;
   v public.ads_campaigns;
 begin
-  perform public.ads_assert_killswitch_off(p_user_id);
-
-  -- Lockvolgorde (overal gelijk): killswitch -> campagne -> auditrijen.
+  -- Afwijzen is bewust toegestaan tijdens een actieve killswitch: het stopt alleen een voorstel en
+  -- verhoogt geen uitgaven. Token-, eigenaar- en statuscontrole blijven gelden.
+  -- Lockvolgorde (overal gelijk): campagne -> auditrijen.
   select * into v from public.ads_campaigns
     where id = p_campaign_id and user_id = p_user_id for update;
   if not found then raise exception 'token_ongeldig' using errcode = 'P0001'; end if;

@@ -152,6 +152,25 @@ function rpcHandle(name: string, args: Row): Response {
     if (flag.active) return "killswitch_actief"
     return null
   }
+  if (name === "ads_approve_campaign") {
+    const err = assertOff(args.p_user_id)
+    if (err) return fail(err)
+    return fail("voorstel_gewijzigd") // in deze tests alleen de killswitch-route nodig
+  }
+  if (name === "ads_reject_approval") {
+    // Afwijzen is bewust GEEN killswitch-controle: alleen token-, eigenaar- en statuscontrole (zoals de SQL).
+    const c = db.ads_campaigns.find((r) => r.id === args.p_campaign_id && r.user_id === args.p_user_id)
+    if (!c) return fail("token_ongeldig")
+    const a = db.ads_audit_log.find((r) => r.approval_token === args.p_token && r.ads_campaign_id === args.p_campaign_id && r.user_id === args.p_user_id && r.action === "goedkeuring_aangevraagd")
+    if (!a) return fail("token_ongeldig")
+    if (a.approval_token_used_at) return fail("token_gebruikt")
+    if (!a.approval_expires_at || new Date(a.approval_expires_at).getTime() <= Date.now()) return fail("token_verlopen")
+    if (c.status !== "wacht_op_goedkeuring") return fail("status_onjuist")
+    a.approval_token_used_at = new Date().toISOString()
+    c.status = "voorstel"
+    db.ads_audit_log.push({ user_id: args.p_user_id, ads_campaign_id: c.id, action: "afgewezen", result: "success" })
+    return json({ ...c })
+  }
   if (name === "ads_claim_meta_creation") {
     const err = assertOff(args.p_user_id)
     if (err) return fail(err)
@@ -254,6 +273,7 @@ async function loadFunction(name: string): Promise<(req: Request) => Promise<Res
 
 const pauseAll = await loadFunction("pause-all-ad-campaigns")
 const createMeta = await loadFunction("create-meta-campaign")
+const confirmAd = await loadFunction("confirm-ad-approval")
 
 function callFn(handler: (r: Request) => Promise<Response>, body: Row) {
   return handler(
@@ -520,6 +540,122 @@ cfg.adsetTargetingOverride = { age_min: 25, age_max: 45, geo_locations: { cities
   check("doelgroep T7: stad + US = geen succes (502)", r.status === 502, `status ${r.status}`)
   check("doelgroep T7: geen advertentie aangemaakt", !cfg.metaCalls.some((x) => x.method === "POST" && /\/ads$/.test(x.path)))
   check("doelgroep T7: status mislukt met targeting_onbevestigd", String(c.meta_error).startsWith("targeting_onbevestigd"), String(c.meta_error))
+}
+
+// ================= Dagbudget, strikte targeting, opruimen en afwijzen tijdens killswitch =================
+// D1-D3: ongeldig dagbudget of dagbudget boven lifetime wordt geweigerd VÓÓR Meta.
+for (const [label, daily] of [["nul", 0], ["subcent 5.005", 5.005], ["hoger dan lifetime (150 > 100)", 150]] as const) {
+  seedCreate()
+  db.ads_campaigns[0].daily_budget = daily
+  cfg.metaCalls = []
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  check(`dagbudget D: ${label} = 400`, r.status === 400, `status ${r.status}`)
+  check(`dagbudget D: ${label} = geen Meta-aanroep`, cfg.metaCalls.length === 0, JSON.stringify(cfg.metaCalls.map((c) => c.path)))
+}
+
+// D4: geldig dagbudget (10 <= 100) gaat als gehele centen naar de advertentieset.
+seedCreate()
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const adsetPost = cfg.metaCalls.find((c) => c.method === "POST" && /^\/act_\d+\/adsets$/.test(c.path))
+  check("dagbudget D4: geldig dagbudget = 200", r.status === 200, `status ${r.status}`)
+  check("dagbudget D4: daily_budget op de adset = 1000 centen", new URLSearchParams(adsetPost?.body ?? "").get("daily_budget") === "1000", adsetPost?.body ?? "")
+}
+
+// T8: automatisering die de doelgroep verbreedt (Advantage+) -> afwijking, teruggedraaid.
+seedCreate()
+cfg.adsetTargetingOverride = { age_min: 25, age_max: 45, geo_locations: { cities: [{ key: "2409" }], location_types: ["home", "recent"] }, flexible_spec: [{ interests: [{ id: "6003", name: "Koffie" }] }], targeting_automation: { advantage_audience: 1 } }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("doelgroep T8: Advantage+ verbreding = 502", r.status === 502, `status ${r.status}`)
+  check("doelgroep T8: afwijking genoemd", String(c.meta_error).includes("targeting_automation"), String(c.meta_error))
+}
+
+// O1: opruimen BEVESTIGD (success:true) -> pas dan melden we teruggedraaid.
+seedCreate()
+cfg.adsetTargetingOverride = { age_min: 18, age_max: 65, geo_locations: { cities: [{ key: "2409" }], location_types: ["home", "recent"] }, flexible_spec: [{ interests: [{ id: "6003", name: "Koffie" }] }], targeting_automation: { advantage_audience: 0 } }
+cfg.deleteResponse = { status: 200, body: { success: true } }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const body = await r.json()
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("opruim O1: bevestigd = teruggedraaid gemeld", r.status === 502 && String(body.error).includes("zijn teruggedraaid"), body.error)
+  check("opruim O1: status mislukt met targeting_onbevestigd", String(c.meta_error).startsWith("targeting_onbevestigd"), String(c.meta_error))
+}
+
+// O2: opruimen NIET bevestigd (HTTP 200 zonder success) -> NIET als teruggedraaid melden, handmatige controle, registratie blijft.
+seedCreate()
+cfg.adsetTargetingOverride = { age_min: 18, age_max: 65, geo_locations: { cities: [{ key: "2409" }], location_types: ["home", "recent"] }, flexible_spec: [{ interests: [{ id: "6003", name: "Koffie" }] }], targeting_automation: { advantage_audience: 0 } }
+cfg.deleteResponse = { status: 200, body: {} }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const body = await r.json()
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("opruim O2: niet bevestigd = geen teruggedraaid-melding", !String(body.error).includes("zijn teruggedraaid") && String(body.error).includes("NIET bevestigd"), body.error)
+  check("opruim O2: handmatige controle (500)", r.status === 500, `status ${r.status}`)
+  check("opruim O2: campagne krijgt handmatige_controle_nodig", c.meta_error === "handmatige_controle_nodig" && c.status === "mislukt", JSON.stringify({ s: c.status, e: c.meta_error }))
+  check("opruim O2: Meta-ID blijft staan", c.meta_campaign_id === "M-NEW")
+  check("opruim O2: registratie blijft staan", db.ads_meta_objecten.some((x) => x.meta_campaign_id === "M-NEW"))
+  check("opruim O2: audit bevat niet-bevestigde verwijdering", db.ads_audit_log.some((x) => String(x.meta_error ?? "").includes("verwijdering niet bevestigd")))
+}
+
+// O3: spend_cap ontbreekt én opruimen niet bevestigd -> handmatige controle, geen teruggedraaid-melding.
+seedCreate()
+cfg.spendCapOverride = "MISSING"
+cfg.deleteResponse = { status: 500, body: { error: { code: 1 } } }
+{
+  const r = await callFn(createMeta, { campaign_id: "cmp1" })
+  const body = await r.json()
+  const c = db.ads_campaigns.find((x) => x.id === "cmp1")!
+  check("opruim O3: spend_cap-fout zonder bevestigde verwijdering = 500 handmatig", r.status === 500 && String(body.error).includes("NIET bevestigd"), body.error)
+  check("opruim O3: Meta-ID wordt vastgelegd voor de noodstop", c.meta_campaign_id === "M-NEW", String(c.meta_campaign_id))
+}
+
+// K1-K3: bevestigingsroute tijdens een actieve killswitch.
+const KUSER = USER
+function seedConfirm(status: string, verlopen = false) {
+  resetDb()
+  resetCfg()
+  db.ads_killswitch.push({ user_id: KUSER, active: true })
+  db.ads_campaigns.push({ id: "cmpK", user_id: KUSER, status, name: "K", lifetime_budget: 100, daily_budget: 10, targeting_json: {} })
+  db.ads_audit_log.push({
+    user_id: KUSER, ads_campaign_id: "cmpK", action: "goedkeuring_aangevraagd", approval_token: "tok-K",
+    approval_expires_at: verlopen ? new Date(Date.now() - 60000).toISOString() : new Date(Date.now() + 900000).toISOString(),
+    approval_token_used_at: null, proposed_value: {},
+  })
+}
+async function callConfirm(body: Row, userToken = "user-token") {
+  return confirmAd(new Request(`${SUPA}/functions/v1/x`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }))
+}
+// K1: afwijzen tijdens killswitch -> 200, token verbruikt, campagne terug naar voorstel.
+seedConfirm("wacht_op_goedkeuring")
+{
+  const r = await callConfirm({ campaign_id: "cmpK", approval_token: "tok-K", decision: "afwijzen" })
+  const c = db.ads_campaigns.find((x) => x.id === "cmpK")!
+  check("killswitch K1: afwijzen tijdens killswitch = 200", r.status === 200, `status ${r.status} ${await r.clone().text()}`)
+  check("killswitch K1: campagne terug naar voorstel", c.status === "voorstel", c.status)
+  check("killswitch K1: token verbruikt", db.ads_audit_log[0].approval_token_used_at != null)
+}
+// K2: goedkeuren tijdens killswitch blijft geblokkeerd (423), status ongewijzigd.
+seedConfirm("wacht_op_goedkeuring")
+{
+  const r = await callConfirm({ campaign_id: "cmpK", approval_token: "tok-K", decision: "goedkeuren", approved_value: { name: "K", lifetime_budget: 100, daily_budget: 10 } })
+  const c = db.ads_campaigns.find((x) => x.id === "cmpK")!
+  check("killswitch K2: goedkeuren tijdens killswitch = 423", r.status === 423, `status ${r.status}`)
+  check("killswitch K2: status ongewijzigd", c.status === "wacht_op_goedkeuring", c.status)
+}
+// K3: afwijzen door een andere eigenaar tijdens killswitch -> geweigerd (eigenaarscontrole blijft).
+seedConfirm("wacht_op_goedkeuring")
+{
+  const r = await callConfirm({ campaign_id: "cmpK", approval_token: "tok-K", decision: "afwijzen" }, "other-token")
+  check("killswitch K3: niet-ingelogde/andere eigenaar = 401", r.status === 401, `status ${r.status}`)
+  const c = db.ads_campaigns.find((x) => x.id === "cmpK")!
+  check("killswitch K3: status ongewijzigd", c.status === "wacht_op_goedkeuring")
 }
 
 console.log(`\n${failures === 0 ? `Alle ${passes} end-to-end tests geslaagd.` : `${failures} test(s) mislukt, ${passes} geslaagd.`}`)

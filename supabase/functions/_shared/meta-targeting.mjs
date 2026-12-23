@@ -3,6 +3,19 @@
 // wordt de campagne NIET aangemaakt (fail-closed): we sturen nooit een andere of lege doelgroep.
 
 const MAX_INTERESTS = 5
+// Locatietypes die we expliciet zetten: woonlocatie en recente locatie, binnen de gekozen stad.
+const LOCATION_TYPES = ["home", "recent"]
+// Targeting-automatisering die we expliciet uitzetten (geen Advantage+ verbreding van de doelgroep).
+const TARGETING_AUTOMATION = { advantage_audience: 0 }
+// Plaatsings- en apparaatvelden die Meta standaard teruggeeft zonder de doelgroep te versmallen.
+const NEUTRALE_SLEUTELS = new Set([
+  "publisher_platforms",
+  "facebook_positions",
+  "instagram_positions",
+  "messenger_positions",
+  "audience_network_positions",
+  "device_platforms",
+])
 
 /** @param {unknown} targeting  @returns {{locatie: string, leeftijdMin: number, leeftijdMax: number, interesses: string[]}} */
 export function parseTargeting(targeting) {
@@ -58,33 +71,22 @@ export async function resolveTargeting(parsed, search) {
   return { geo, interests }
 }
 
-/** Bouwt het Meta-targetingobject voor de advertentieset. */
+/**
+ * Bouwt het Meta-targetingobject. Alle interesses zitten in ÉÉN groep (binnen een groep geldt OR);
+ * er is precies één groep of geen. Locatie is een stad met woon- en recente locatie, zonder radius.
+ */
 export function buildAdsetTargeting(parsed, resolved) {
   const targeting = {
-    geo_locations: { cities: [{ key: resolved.geo.key }] },
+    geo_locations: { cities: [{ key: resolved.geo.key }], location_types: [...LOCATION_TYPES] },
     age_min: parsed.leeftijdMin,
     age_max: parsed.leeftijdMax,
+    targeting_automation: { ...TARGETING_AUTOMATION },
   }
   if (resolved.interests.length > 0) {
     targeting.flexible_spec = [{ interests: resolved.interests.map((i) => ({ id: i.id, name: i.name })) }]
   }
   return targeting
 }
-
-/**
- * Sleutels die Meta standaard teruggeeft zonder de doelgroep te versmallen (plaatsingen, automatisering).
- * Elke andere niet-lege targetingregel die we niet zelf hebben gezet, wordt als afwijking gemeld.
- */
-const NEUTRALE_SLEUTELS = new Set([
-  "targeting_automation",
-  "publisher_platforms",
-  "facebook_positions",
-  "instagram_positions",
-  "messenger_positions",
-  "audience_network_positions",
-  "device_platforms",
-  "locales",
-])
 
 function isLeeg(waarde) {
   if (waarde === undefined || waarde === null) return true
@@ -93,10 +95,13 @@ function isLeeg(waarde) {
   return false
 }
 
+function setGelijk(a, b) {
+  return [...a].map(String).sort().join(",") === [...b].map(String).sort().join(",")
+}
+
 /**
  * Vergelijkt de teruggelezen Meta-targeting strikt met wat we hebben aangevraagd.
- * Elke extra locatie (ook een extra land), extra regel of extra interesse is een afwijking.
- * Retourneert een lijst van afwijkingen; leeg = correct.
+ * Retourneert de afwijkingen; leeg = correct. Elke afwijking is een reden om de advertentieset terug te draaien.
  */
 export function verifyAdsetTargeting(actual, expected) {
   const afwijkingen = []
@@ -105,24 +110,45 @@ export function verifyAdsetTargeting(actual, expected) {
   if (actual.age_min !== expected.age_min) afwijkingen.push("age_min")
   if (actual.age_max !== expected.age_max) afwijkingen.push("age_max")
 
-  // Locatie: alleen de gevraagde steden. Landen, regio's, postcodes, uitsluitingen e.d. zijn afwijkingen.
+  // Locatie: alleen de gevraagde steden, zonder stadsradius, en met precies de gevraagde locatietypes.
   const geo = actual.geo_locations ?? {}
   const geoSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "cities" && k !== "location_types" && !isLeeg(geo[k]))
-  const gotCities = (geo.cities ?? []).map((c) => String(c?.key)).sort().join(",")
-  const wantCities = expected.geo_locations.cities.map((c) => String(c.key)).sort().join(",")
-  if (geoSleutelsAfwijkend || gotCities !== wantCities) afwijkingen.push("locatie")
+  const steden = geo.cities ?? []
+  const stadSleutelsAfwijkend = steden.some((c) => c?.radius !== undefined || c?.distance_unit !== undefined)
+  const gotCities = steden.map((c) => c?.key)
+  const wantCities = expected.geo_locations.cities.map((c) => c.key)
+  if (geoSleutelsAfwijkend || stadSleutelsAfwijkend || !setGelijk(gotCities, wantCities)) afwijkingen.push("locatie")
+  if (geo.location_types !== undefined && !setGelijk(geo.location_types ?? [], expected.geo_locations.location_types)) {
+    afwijkingen.push("location_types")
+  }
 
-  // Interesses: exact de gevraagde lijst, geen extra specificaties of andere criteria per specificatie.
+  // Interesses: precies één groep (of geen als er geen interesses zijn), met precies de gevraagde interesses.
   const specs = actual.flexible_spec ?? []
-  const specSleutelsAfwijkend = specs.some((s) => Object.keys(s ?? {}).some((k) => k !== "interests" && !isLeeg(s[k])))
-  const gotInterests = specs.flatMap((s) => (s?.interests ?? []).map((i) => String(i?.id))).sort().join(",")
-  const wantInterests = (expected.flexible_spec ?? []).flatMap((s) => s.interests.map((i) => String(i.id))).sort().join(",")
-  if (specSleutelsAfwijkend || gotInterests !== wantInterests) afwijkingen.push("interesses")
+  const verwachteGroepen = expected.flexible_spec ?? []
+  if (specs.length !== verwachteGroepen.length) {
+    afwijkingen.push("interesse_groepering")
+  } else if (specs.length === 1) {
+    const groep = specs[0] ?? {}
+    if (Object.keys(groep).some((k) => k !== "interests" && !isLeeg(groep[k]))) afwijkingen.push("interesse_groepering")
+    const gotInterests = (groep.interests ?? []).map((i) => i?.id)
+    const wantInterests = verwachteGroepen[0].interests.map((i) => i.id)
+    if (!setGelijk(gotInterests, wantInterests)) afwijkingen.push("interesses")
+  }
 
-  // Overige, niet-neutrale targetingregels (bv. custom audiences, uitsluitingen, gedrag) mogen niet aanwezig zijn.
+  // Targeting-automatisering: Advantage+ mag de doelgroep niet verbreden.
+  const auto = actual.targeting_automation
+  if (auto !== undefined && auto !== null) {
+    const andere = Object.keys(auto).some((k) => k !== "advantage_audience" && !isLeeg(auto[k]))
+    if (andere || (auto.advantage_audience ?? 0) !== 0) afwijkingen.push("targeting_automation")
+  }
+
+  // Talen: we beperken niet op taal; een gezette taalselectie is een ongewenste afwijking.
+  if (!isLeeg(actual.locales)) afwijkingen.push("locales")
+
+  // Overige, niet-neutrale targetingregels (custom audiences, uitsluitingen, gedrag) mogen niet aanwezig zijn.
+  const afgehandeld = new Set(["age_min", "age_max", "geo_locations", "flexible_spec", "targeting_automation", "locales"])
   for (const sleutel of Object.keys(actual)) {
-    if (["age_min", "age_max", "geo_locations", "flexible_spec"].includes(sleutel)) continue
-    if (NEUTRALE_SLEUTELS.has(sleutel)) continue
+    if (afgehandeld.has(sleutel) || NEUTRALE_SLEUTELS.has(sleutel)) continue
     if (!isLeeg(actual[sleutel])) afwijkingen.push(`extra_regel:${sleutel}`)
   }
   return afwijkingen
@@ -138,6 +164,17 @@ export function budgetToCents(value) {
   const cents = Math.round(n * 100)
   if (Math.abs(cents - n * 100) > 1e-6 || !Number.isSafeInteger(cents) || cents <= 0) throw new Error("ongeldig_budget")
   return cents
+}
+
+/**
+ * Valideert lifetime- en dagbudget vóór er iets op Meta gebeurt. Het dagbudget mag niet hoger zijn dan het lifetime-budget.
+ * Gooit "ongeldig_budget" of "dagbudget_hoger_dan_lifetime".
+ */
+export function validateBudgets({ lifetime, daily }) {
+  const lifetimeCents = budgetToCents(lifetime)
+  const dailyCents = budgetToCents(daily)
+  if (dailyCents > lifetimeCents) throw new Error("dagbudget_hoger_dan_lifetime")
+  return { lifetimeCents, dailyCents }
 }
 
 /**

@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
+import { validateBudgets } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -100,8 +101,12 @@ Deno.serve(async (req) => {
     if (!approved_value || typeof approved_value !== "object") {
       return jsonResponse({ error: "approved_value is verplicht bij goedkeuren." }, 400)
     }
-    if (approved_value.daily_budget > approved_value.lifetime_budget) {
-      return jsonResponse({ error: "daily_budget mag niet hoger zijn dan lifetime_budget." }, 400)
+    try {
+      validateBudgets({ lifetime: approved_value.lifetime_budget, daily: approved_value.daily_budget })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ""
+      if (msg === "dagbudget_hoger_dan_lifetime") return jsonResponse({ error: "daily_budget mag niet hoger zijn dan lifetime_budget." }, 400)
+      return jsonResponse({ error: "Budgetten moeten positieve bedragen zijn met maximaal 2 decimalen." }, 400)
     }
 
     const { error } = await admin.rpc("ads_approve_campaign", {

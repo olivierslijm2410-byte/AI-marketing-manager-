@@ -174,21 +174,37 @@ begin
   raise notice 'A10 ok: goedkeuring-RPC''s alleen voor service_role';
 end $$;
 
--- A11: afwijzen tijdens een actieve killswitch wordt geblokkeerd; het token blijft onverbruikt.
+-- A11: afwijzen is toegestaan tijdens een actieve killswitch; token wordt verbruikt, campagne terug naar voorstel.
 do $$
+declare v public.ads_campaigns;
 begin
   perform public.ads_request_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f4',
     '30000000-0000-0000-0000-0000000000a5', now() + interval '15 minutes');
   perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', true);
+  v := public.ads_reject_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f4', '30000000-0000-0000-0000-0000000000a5');
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', false);
+  if v.status <> 'voorstel' then raise exception 'A11 mislukt: status % na afwijzen tijdens killswitch', v.status; end if;
+  if (select approval_token_used_at from public.ads_audit_log where approval_token = '30000000-0000-0000-0000-0000000000a5') is null then
+    raise exception 'A11 mislukt: token niet verbruikt na afwijzen';
+  end if;
+  raise notice 'A11 ok: afwijzen werkt tijdens killswitch, token verbruikt, status voorstel';
+end $$;
+
+-- A12: afwijzen met een token van een andere eigenaar wordt ook tijdens killswitch geweigerd (eigenaarscontrole blijft).
+do $$
+begin
+  perform public.ads_request_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f2',
+    '30000000-0000-0000-0000-0000000000a6', now() + interval '15 minutes');
+  perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', true);
   begin
-    perform public.ads_reject_approval('00000000-0000-0000-0000-000000000001', '20000000-0000-0000-0000-0000000000f4', '30000000-0000-0000-0000-0000000000a5');
-    raise exception 'A11 mislukt: afwijzen toegelaten met actieve killswitch';
+    perform public.ads_reject_approval('00000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-0000000000f2', '30000000-0000-0000-0000-0000000000a6');
+    raise exception 'A12 mislukt: andere eigenaar kon afwijzen';
   exception when others then
-    if sqlerrm not like '%killswitch_actief%' then raise; end if;
+    if sqlerrm <> 'token_ongeldig' then raise; end if;
   end;
   perform public.ads_set_killswitch('00000000-0000-0000-0000-000000000001', false);
-  if (select approval_token_used_at from public.ads_audit_log where approval_token = '30000000-0000-0000-0000-0000000000a5') is not null then
-    raise exception 'A11 mislukt: token verbruikt door geblokkeerde afwijzing';
+  if (select approval_token_used_at from public.ads_audit_log where approval_token = '30000000-0000-0000-0000-0000000000a6') is not null then
+    raise exception 'A12 mislukt: token verbruikt door geweigerde afwijzing';
   end if;
-  raise notice 'A11 ok: afwijzen geblokkeerd door killswitch, token onverbruikt';
+  raise notice 'A12 ok: afwijzen door andere eigenaar geweigerd, ook tijdens killswitch';
 end $$;

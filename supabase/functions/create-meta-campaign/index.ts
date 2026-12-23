@@ -3,7 +3,7 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
 import { metaCodeText, metaDeleteConfirmed, metaRequest, pauseOnMeta } from "../_shared/meta-ads.mjs"
 import { creationFailureOutcome } from "../_shared/killswitch.mjs"
-import { budgetToCents, buildAdsetTargeting, parseTargeting, resolveTargeting, verifyAdsetTargeting, verifySpendCap } from "../_shared/meta-targeting.mjs"
+import { buildAdsetTargeting, parseTargeting, resolveTargeting, validateBudgets, verifyAdsetTargeting, verifySpendCap } from "../_shared/meta-targeting.mjs"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -129,12 +129,16 @@ Deno.serve(async (req) => {
     }
     if (!campaign.post_id) return jsonResponse({ error: "Campagne heeft geen gekoppelde post." }, 400)
 
-    // Budget vóór elke Meta-aanroep: alleen een positief bedrag dat exact in centen past.
+    // Budget vóór elke Meta-aanroep: positieve gehele centen, en het dagbudget niet hoger dan het lifetime-budget.
     let lifetimeCents: number
+    let dailyCents: number
     try {
-      lifetimeCents = budgetToCents(campaign.lifetime_budget)
-    } catch {
-      return jsonResponse({ error: "Het lifetime-budget moet een positief bedrag zijn met maximaal 2 decimalen." }, 400)
+      ;({ lifetimeCents, dailyCents } = validateBudgets({ lifetime: campaign.lifetime_budget, daily: campaign.daily_budget }))
+    } catch (err) {
+      if (err instanceof Error && err.message === "dagbudget_hoger_dan_lifetime") {
+        return jsonResponse({ error: "Het dagbudget mag niet hoger zijn dan het lifetime-budget." }, 400)
+      }
+      return jsonResponse({ error: "Budgetten moeten positieve bedragen zijn met maximaal 2 decimalen." }, 400)
     }
 
     const { data: channel, error: channelError } = await admin
@@ -226,6 +230,53 @@ Deno.serve(async (req) => {
       return true
     }
 
+    // Opruimen in volgorde. Geeft de labels terug van objecten waarvan Meta het verwijderen NIET bevestigde.
+    const ruimOp = async (objecten: { id: string | null; label: string }[]): Promise<string[]> => {
+      const nietBevestigd: string[] = []
+      for (const o of objecten) {
+        if (!o.id) continue
+        if (!(await cleanup(o.id, o.label))) nietBevestigd.push(o.label)
+      }
+      return nietBevestigd
+    }
+
+    // Mislukking afhandelen. "Teruggedraaid" wordt alleen gemeld als Meta elk verwijderen bevestigt.
+    // Anders: handmatige controle, en Meta-ID en register blijven staan zodat de noodstop ze ziet.
+    const mislukt = async (
+      reden: string,
+      opruimen: { id: string | null; label: string }[],
+      publiekeFout: string,
+      bewaarMetaId: string | null,
+    ) => {
+      const nietBevestigd = await ruimOp(opruimen)
+      if (nietBevestigd.length === 0) {
+        await markFailed(reden)
+        return jsonResponse({ error: `${publiekeFout} De objecten op Meta zijn teruggedraaid (Meta heeft het verwijderen bevestigd).` }, 502)
+      }
+      const detail = `handmatige_controle_nodig (${reden}; verwijdering niet bevestigd: ${nietBevestigd.join(", ")})`
+      await admin
+        .from("ads_campaigns")
+        .update({
+          status: "mislukt",
+          meta_error: "handmatige_controle_nodig",
+          ...(bewaarMetaId ? { meta_campaign_id: bewaarMetaId } : {}),
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", campaign.id)
+        .eq("user_id", user.id)
+      await admin.from("ads_audit_log").insert({
+        user_id: user.id,
+        ads_campaign_id: campaign.id,
+        action: "mislukt",
+        result: "failed",
+        meta_error: detail,
+      })
+      return jsonResponse(
+        { error: `${publiekeFout} Het verwijderen op Meta is NIET bevestigd voor: ${nietBevestigd.join(", ")}. Er is niets als teruggedraaid gemeld; handmatige controle in Meta Ads Manager is nodig.` },
+        500,
+      )
+    }
+
     // Stap 2: campagne op Meta, PAUSED. De naam is door de gebruiker in te vullen en bewijst niets over eigendom;
     // eigendom wordt vastgelegd in het server-side register (ads_meta_objecten) in stap 2a.
     const { campaignObjective, optimizationGoal } = mapObjectiveToMeta(campaign.objective)
@@ -294,15 +345,11 @@ Deno.serve(async (req) => {
     // Controle vóór live gebruik: de spend_cap moet op Meta exact staan. Anders gaat er geen advertentieset aan.
     const capRes = await metaRequest({ method: "GET", path: `/${metaCampaignId}`, params: { fields: "spend_cap" }, token })
     if (capRes.kind !== "ok" || !verifySpendCap(capRes.body?.spend_cap, lifetimeCents)) {
-      const cleaned = await cleanup(metaCampaignId, "campagne (spend_cap onbevestigd)")
-      await markFailed(`spend_cap_onbevestigd (${capRes.kind})`)
-      return jsonResponse(
-        {
-          error: cleaned
-            ? "De budgetbegrenzing kon niet op Meta worden bevestigd. De campagne is teruggedraaid."
-            : "De budgetbegrenzing kon niet op Meta worden bevestigd en de campagne kon niet worden teruggedraaid. Handmatige controle in Meta Ads Manager is nodig.",
-        },
-        502,
+      return mislukt(
+        `spend_cap_onbevestigd (${capRes.kind})`,
+        [{ id: metaCampaignId, label: "campagne (spend_cap onbevestigd)" }],
+        "De budgetbegrenzing kon niet op Meta worden bevestigd.",
+        metaCampaignId,
       )
     }
 
@@ -325,7 +372,7 @@ Deno.serve(async (req) => {
       params: formParams({
         name: `${campaign.name} - advertentieset`,
         campaign_id: metaCampaignId,
-        daily_budget: Math.round(campaign.daily_budget * 100),
+        daily_budget: dailyCents,
         billing_event: "IMPRESSIONS",
         optimization_goal: optimizationGoal,
         bid_strategy: "LOWEST_COST_WITHOUT_CAP",
@@ -337,9 +384,12 @@ Deno.serve(async (req) => {
       token,
     })
     if (adSetRes.kind !== "ok" || !adSetRes.body?.id) {
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(adSetRes.kind === "meta_fout" ? metaCodeText(adSetRes.body) : `advertentieset_onbekend (${adSetRes.kind})`)
-      return jsonResponse({ error: "Meta-advertentieset aanmaken mislukt." }, 502)
+      return mislukt(
+        adSetRes.kind === "meta_fout" ? metaCodeText(adSetRes.body) : `advertentieset_onbekend (${adSetRes.kind})`,
+        [{ id: metaCampaignId, label: "campagne" }],
+        "Meta-advertentieset aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
     const adSetId = String(adSetRes.body.id)
 
@@ -347,10 +397,15 @@ Deno.serve(async (req) => {
     const setRes = await metaRequest({ method: "GET", path: `/${adSetId}`, params: { fields: "targeting" }, token })
     const afwijkingen = setRes.kind === "ok" ? verifyAdsetTargeting(setRes.body?.targeting, expectedTargeting) : ["meta_leesfout"]
     if (afwijkingen.length > 0) {
-      await cleanup(adSetId, "advertentieset (targeting onbevestigd)")
-      await cleanup(metaCampaignId, "campagne (targeting onbevestigd)")
-      await markFailed(`targeting_onbevestigd (${afwijkingen.join(",")})`)
-      return jsonResponse({ error: "De doelgroep kon niet worden bevestigd op Meta. De campagne is teruggedraaid." }, 502)
+      return mislukt(
+        `targeting_onbevestigd (${afwijkingen.join(",")})`,
+        [
+          { id: adSetId, label: "advertentieset (targeting onbevestigd)" },
+          { id: metaCampaignId, label: "campagne (targeting onbevestigd)" },
+        ],
+        "De doelgroep kon niet worden bevestigd op Meta.",
+        metaCampaignId,
+      )
     }
 
     // Stap 4: creative.
@@ -369,10 +424,15 @@ Deno.serve(async (req) => {
       token,
     })
     if (creativeRes.kind !== "ok" || !creativeRes.body?.id) {
-      await cleanup(adSetId, "advertentieset")
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(creativeRes.kind === "meta_fout" ? metaCodeText(creativeRes.body) : `creative_onbekend (${creativeRes.kind})`)
-      return jsonResponse({ error: "Meta-creative aanmaken mislukt." }, 502)
+      return mislukt(
+        creativeRes.kind === "meta_fout" ? metaCodeText(creativeRes.body) : `creative_onbekend (${creativeRes.kind})`,
+        [
+          { id: adSetId, label: "advertentieset" },
+          { id: metaCampaignId, label: "campagne" },
+        ],
+        "Meta-creative aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
     const creativeId = String(creativeRes.body.id)
 
@@ -389,11 +449,16 @@ Deno.serve(async (req) => {
       token,
     })
     if (adRes.kind !== "ok") {
-      await cleanup(creativeId, "creative")
-      await cleanup(adSetId, "advertentieset")
-      await cleanup(metaCampaignId, "campagne")
-      await markFailed(adRes.kind === "meta_fout" ? metaCodeText(adRes.body) : `advertentie_onbekend (${adRes.kind})`)
-      return jsonResponse({ error: "Meta-advertentie aanmaken mislukt." }, 502)
+      return mislukt(
+        adRes.kind === "meta_fout" ? metaCodeText(adRes.body) : `advertentie_onbekend (${adRes.kind})`,
+        [
+          { id: creativeId, label: "creative" },
+          { id: adSetId, label: "advertentieset" },
+          { id: metaCampaignId, label: "campagne" },
+        ],
+        "Meta-advertentie aanmaken mislukt.",
+        metaCampaignId,
+      )
     }
 
     // Stap 6: als de noodstop tijdens het aanmaken is ingeschakeld, pauzeren we de nieuwe campagne

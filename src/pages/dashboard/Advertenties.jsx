@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { killUiAfterDeactivate } from '../../lib/killswitchUi'
 import { Link } from 'react-router-dom'
 import { supabase } from '../../supabaseClient'
 import { useAuth } from '../../context/useAuth'
@@ -11,6 +12,10 @@ const REQUEST_APPROVAL_ERROR_MESSAGE = 'Aanvragen van goedkeuring mislukt, probe
 const VIEW_APPROVAL_ERROR_MESSAGE = 'Kon de goedkeuringsaanvraag niet ophalen.'
 const CONFIRM_ERROR_MESSAGE = 'Bevestigen mislukt, probeer opnieuw.'
 const PAUSE_ERROR_MESSAGE = 'Pauzeren mislukt, probeer opnieuw.'
+const NETWORK_ERROR_MESSAGE = 'Geen verbinding met de server. Controleer je verbinding en probeer opnieuw.'
+const LOAD_ERROR_MESSAGE = 'Kon de advertentiegegevens niet laden. Probeer de pagina opnieuw te laden.'
+const KILLSWITCH_UNKNOWN_MESSAGE = 'De status van de noodstop kon niet worden gelezen. Nieuwe activaties blijven geblokkeerd tot dit is opgelost.'
+const KILLSWITCH_DEACTIVATE_CONFIRM = 'Weet je zeker dat je de noodstop wilt uitschakelen? Campagnes worden niet automatisch hervat; dat doe je zelf per campagne.'
 const CREATE_META_ERROR_MESSAGE = 'Aanmaken op Meta mislukt, probeer opnieuw.'
 const META_SUCCESS_MESSAGE =
   "Campagne is aangemaakt op Meta en staat daar gepauzeerd — er wordt geen geld uitgegeven totdat je 'm zelf in Meta Ads Manager op actief zet."
@@ -151,14 +156,19 @@ async function callAdsFunction(name, body) {
     data: { session },
   } = await supabase.auth.getSession()
 
-  const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/${name}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${session?.access_token}`,
-    },
-    body: JSON.stringify(body ?? {}),
-  })
+  let response
+  try {
+    response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/${name}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session?.access_token}`,
+      },
+      body: JSON.stringify(body ?? {}),
+    })
+  } catch {
+    return { ok: false, status: 0, data: { error: NETWORK_ERROR_MESSAGE } }
+  }
 
   const data = await response.json().catch(() => ({}))
   return { ok: response.ok, status: response.status, data }
@@ -422,44 +432,88 @@ export default function Advertenties() {
   const [killStep, setKillStep] = useState('idle')
   const [killError, setKillError] = useState('')
   const [killPausedCount, setKillPausedCount] = useState(null)
+  // 'laden' | 'actief' | 'inactief' | 'onbekend'. 'onbekend' behandelen we als actief (fail-closed).
+  const [killswitchStatus, setKillswitchStatus] = useState('laden')
+  const [killswitchError, setKillswitchError] = useState('')
+  const [loadError, setLoadError] = useState('')
+
+  const refreshCampaigns = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('ads_campaigns')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false })
+      if (error) return false
+      setCampaigns(data ?? [])
+      return true
+    } catch {
+      return false
+    }
+  }, [user.id])
+
+  const loadKillswitchStatus = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('ads_killswitch')
+        .select('active')
+        .eq('user_id', user.id)
+        .maybeSingle()
+      if (error || !data) {
+        setKillswitchStatus('onbekend')
+        return
+      }
+      setKillswitchStatus(data.active === false ? 'inactief' : 'actief')
+    } catch {
+      setKillswitchStatus('onbekend')
+    }
+  }, [user.id])
 
   useEffect(() => {
     let cancelled = false
 
     async function loadData() {
       setLoading(true)
+      setLoadError('')
+      await loadKillswitchStatus()
 
-      const { data: channel } = await supabase
-        .from('channels')
-        .select('id')
-        .eq('user_id', user.id)
-        .eq('platform', 'instagram')
-        .maybeSingle()
-
-      if (cancelled) return
-      setInstagramChannel(channel)
-
-      if (channel) {
-        const [{ data: channelPosts }, { data: userCampaigns }] = await Promise.all([
-          supabase
-            .from('posts')
-            .select('id, topic, caption, status')
-            .eq('channel_id', channel.id)
-            .in('status', ['goedgekeurd', 'geplaatst'])
-            .order('created_at', { ascending: false }),
-          supabase
-            .from('ads_campaigns')
-            .select('*')
-            .eq('user_id', user.id)
-            .order('created_at', { ascending: false }),
-        ])
+      try {
+        const { data: channel, error: channelError } = await supabase
+          .from('channels')
+          .select('id')
+          .eq('user_id', user.id)
+          .eq('platform', 'instagram')
+          .maybeSingle()
 
         if (cancelled) return
-        setPosts(channelPosts ?? [])
-        setCampaigns(userCampaigns ?? [])
-      }
+        if (channelError) throw channelError
+        setInstagramChannel(channel)
 
-      setLoading(false)
+        if (channel) {
+          const [postsResult, campaignsResult] = await Promise.all([
+            supabase
+              .from('posts')
+              .select('id, topic, caption, status')
+              .eq('channel_id', channel.id)
+              .in('status', ['goedgekeurd', 'geplaatst'])
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('ads_campaigns')
+              .select('*')
+              .eq('user_id', user.id)
+              .order('created_at', { ascending: false }),
+          ])
+
+          if (cancelled) return
+          if (postsResult.error || campaignsResult.error) throw postsResult.error ?? campaignsResult.error
+          setPosts(postsResult.data ?? [])
+          setCampaigns(campaignsResult.data ?? [])
+        }
+      } catch {
+        if (!cancelled) setLoadError(LOAD_ERROR_MESSAGE)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
     }
 
     loadData()
@@ -467,7 +521,7 @@ export default function Advertenties() {
     return () => {
       cancelled = true
     }
-  }, [user.id])
+  }, [user.id, loadKillswitchStatus])
 
   async function requestApproval({ id, name }) {
     const { ok, data } = await callAdsFunction('request-ad-approval', { campaign_id: id })
@@ -568,16 +622,54 @@ export default function Advertenties() {
 
     const { ok, data } = await callAdsFunction('pause-all-ad-campaigns', {})
 
+    // Na elke poging de werkelijke situatie uit de database lezen, niet lokaal raden.
+    // Zo ziet de UI alleen 'gepauzeerd' wat de server heeft bevestigd en weggeschreven.
+    await refreshCampaigns()
+    await loadKillswitchStatus()
+
+    setKillPausedCount(data.paused_count ?? (data.campaign_ids ?? []).length)
     if (!ok) {
       setKillStep('error')
       setKillError(data.error || PAUSE_ERROR_MESSAGE)
       return
     }
-
-    const pausedIds = data.campaign_ids ?? []
-    setCampaigns((prev) => prev.map((c) => (pausedIds.includes(c.id) ? { ...c, status: 'gepauzeerd' } : c)))
-    setKillPausedCount(data.paused_count ?? pausedIds.length)
     setKillStep('done')
+  }
+
+  async function handleDeactivateKillswitch() {
+    if (!window.confirm(KILLSWITCH_DEACTIVATE_CONFIRM)) return
+    setKillswitchError('')
+    const { ok, data } = await callAdsFunction('deactivate-ad-killswitch', {})
+    if (!ok) {
+      setKillswitchError(data.error || 'Kon de noodstop niet uitschakelen. Probeer opnieuw.')
+      await loadKillswitchStatus()
+      return
+    }
+    // Oude pauzeermelding of foutstap wissen; de knop 'Pauzeer alle advertenties' is weer vers.
+    const reset = killUiAfterDeactivate()
+    setKillStep(reset.killStep)
+    setKillError(reset.killError)
+    setKillPausedCount(reset.killPausedCount)
+    setKillswitchStatus('inactief')
+  }
+
+  function renderKillswitchBanner() {
+    if (killswitchStatus === 'laden' || killswitchStatus === 'inactief') return null
+    if (killswitchStatus === 'onbekend') {
+      return (
+        <div role="alert" style={{ marginBottom: '12px' }}>
+          <p>{KILLSWITCH_UNKNOWN_MESSAGE}</p>
+          <button type="button" onClick={loadKillswitchStatus}>Opnieuw controleren</button>
+        </div>
+      )
+    }
+    return (
+      <div role="alert" style={{ marginBottom: '12px' }}>
+        <p>De noodstop is actief. Nieuwe campagnes kunnen niet worden geactiveerd of goedgekeurd.</p>
+        <button type="button" onClick={handleDeactivateKillswitch}>Noodstop uitschakelen</button>
+        {killswitchError && <p>{killswitchError}</p>}
+      </div>
+    )
   }
 
   function renderKillSwitch() {
@@ -732,6 +824,10 @@ export default function Advertenties() {
       return <p>Laden...</p>
     }
 
+    if (loadError) {
+      return <p role="alert">{loadError}</p>
+    }
+
     if (!instagramChannel) {
       return (
         <p>
@@ -753,6 +849,7 @@ export default function Advertenties() {
   return (
     <div>
       <h1>Advertenties</h1>
+      {renderKillswitchBanner()}
       {renderKillSwitch()}
       {renderContent()}
       {modalInfo && (

@@ -129,11 +129,23 @@ export default function Contentkalender() {
       if (cancelled) return
       setWebsiteChannel(channel)
 
-      if (channel) {
+      // Posts horen bij het Instagram-kanaal (daar wordt gepubliceerd). Oude posts
+      // kunnen nog aan het websitekanaal hangen; die blijven zichtbaar, zodat ze
+      // niet onbereikbaar worden.
+      const { data: contentChannels } = await supabase
+        .from('channels')
+        .select('id')
+        .eq('user_id', user.id)
+        .in('platform', ['instagram', 'website'])
+
+      if (cancelled) return
+      const channelIds = (contentChannels ?? []).map((c) => c.id)
+
+      if (channelIds.length > 0) {
         const { data: channelPosts } = await supabase
           .from('posts')
           .select('*')
-          .eq('channel_id', channel.id)
+          .in('channel_id', channelIds)
           .order('priority', { ascending: true })
 
         if (cancelled) return

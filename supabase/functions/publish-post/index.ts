@@ -31,6 +31,9 @@ const RETRY_POLICY: Record<string, { retryable: boolean; max: number }> = {
   missing_image: { retryable: false, max: 0 },
   missing_caption: { retryable: false, max: 0 },
   no_channel: { retryable: false, max: 0 },
+  // Post hangt aan een kanaal dat geen Instagram-kanaal is (bijv. het website-
+  // kanaal). Niet retryen: de koppeling moet eerst worden gecorrigeerd.
+  wrong_channel: { retryable: false, max: 0 },
   unknown_error: { retryable: true, max: 1 },
   // Gebruikt in de kritieke terugval: Meta heeft al gepubliceerd, de database-
   // update mislukte. Nooit automatisch opnieuw proberen — dat zou een dubbele
@@ -53,6 +56,7 @@ interface ClaimedPost {
 }
 
 interface ChannelRow {
+  platform: string | null
   instagram_account_id: string | null
   access_token: string | null
   token_expires_at: string | null
@@ -317,13 +321,19 @@ Deno.serve(async (req) => {
     // Validaties vóór elke Meta-aanroep
     const { data: channel, error: channelError } = await supabaseAdmin
       .from("channels")
-      .select("instagram_account_id, access_token, token_expires_at")
+      .select("platform, instagram_account_id, access_token, token_expires_at")
       .eq("id", claimed.channel_id)
       .maybeSingle<ChannelRow>()
 
     if (channelError) {
       const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Kon kanaal niet ophalen.", currentAccessToken)
       return jsonResponse({ error: "no_channel", final: result.final }, 200)
+    }
+    // Alleen een Instagram-kanaal kan worden gepubliceerd. Een post op een ander
+    // kanaal (bijv. het website-kanaal) wordt niet naar Meta gestuurd.
+    if (channel && channel.platform !== "instagram") {
+      const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "wrong_channel", "Post is niet aan een Instagram-kanaal gekoppeld.", currentAccessToken)
+      return jsonResponse({ error: "wrong_channel", final: result.final }, 200)
     }
     if (!channel?.access_token || !channel.instagram_account_id) {
       const result = await failAttempt(supabaseAdmin, post_id, claimed.retry_count, "no_channel", "Geen actieve Instagram-koppeling.", currentAccessToken)

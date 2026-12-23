@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchBlockMessage } from "../_shared/killswitch.mjs"
@@ -18,7 +19,7 @@ function jsonResponse(body: unknown, status: number): Response {
   })
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("request-ad-approval", async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }

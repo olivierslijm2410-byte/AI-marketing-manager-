@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { validateBudgets } from "../_shared/meta-targeting.mjs"
@@ -49,7 +50,7 @@ function rpcErrorResponse(message: string | undefined): Response {
   return jsonResponse({ error: "Kon de beslissing niet vastleggen. Probeer opnieuw." }, 500)
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("confirm-ad-approval", async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }

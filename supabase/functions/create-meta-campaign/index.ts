@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { isKillswitchActive } from "../_shared/killswitch.mjs"
@@ -71,7 +72,7 @@ function formParams(values: Record<string, unknown>): Record<string, string> {
   return out
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("create-meta-campaign", async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }

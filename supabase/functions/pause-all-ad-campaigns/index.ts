@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import {
@@ -72,7 +73,7 @@ async function fetchRegistry(
   }
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("pause-all-ad-campaigns", async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }

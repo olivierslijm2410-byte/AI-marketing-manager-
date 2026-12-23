@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2"
 import { parseWebsiteUrl } from "../_shared/ad-proposal-settings.mjs"
@@ -233,7 +234,7 @@ function validateProposal(
   return null
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("generate-ad-proposal", async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders })
   }

@@ -1,3 +1,4 @@
+import { serveWithSentry } from "../_shared/sentry.ts"
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient } from "jsr:@supabase/supabase-js@2"
 import { parseWebsiteUrl } from "../_shared/ad-proposal-settings.mjs"
@@ -12,7 +13,7 @@ function respond(body: unknown, status: number) {
   return new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } })
 }
 
-Deno.serve(async (req) => {
+serveWithSentry("update-ad-proposal", async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: cors })
   if (req.method !== "POST") return respond({ error: "Methode niet toegestaan." }, 405)
   try {

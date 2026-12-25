@@ -327,7 +327,13 @@ export default function Contentkalender() {
 
     try {
       const data = await callGenerateCopy(postId)
-      updatePostInState(postId, { caption: data.caption, hashtags: data.hashtags, status: data.status })
+      updatePostInState(postId, {
+        caption: data.caption,
+        hashtags: data.hashtags,
+        status: data.status,
+        caption_goedgekeurd: false,
+      })
+      setApproveStatus('idle')
       setGenerateStatus('idle')
     } catch {
       setGenerateStatus('error')
@@ -408,7 +414,12 @@ export default function Contentkalender() {
 
     try {
       const imageData = await callGeneratePostImage(postId)
-      updatePostInState(postId, { image_status: imageData.image_status, image_url: imageData.image_url })
+      updatePostInState(postId, {
+        image_status: imageData.image_status,
+        image_url: imageData.image_url,
+        afbeelding_goedgekeurd: false,
+      })
+      setApproveStatus('idle')
     } catch (err) {
       updatePostInState(postId, { image_status: 'failed', image_error: err.message })
     } finally {
@@ -487,6 +498,7 @@ export default function Contentkalender() {
         hashtags: data.hashtags,
         status: data.status,
         rejection_reason: reason,
+        caption_goedgekeurd: false,
       })
       setRejectStatus('idle')
       setShowRejectForm(false)
@@ -522,19 +534,18 @@ export default function Contentkalender() {
                 Opnieuw genereren
               </button>
             </div>
-            {post.status === 'wacht_op_goedkeuring' && (
+            {post.status === 'wacht_op_goedkeuring' && !post.afbeelding_goedgekeurd && (
               <div style={{ marginTop: '12px' }}>
-                {post.afbeelding_goedgekeurd ? (
-                  <p>Afbeelding goedgekeurd.</p>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleApproveOnderdeel(post.id, 'afbeelding_goedgekeurd')}
-                    disabled={approveStatus === 'approving'}
-                  >
-                    {approveStatus === 'approving' ? 'Bezig...' : 'Afbeelding goedkeuren'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handleApproveOnderdeel(post.id, 'afbeelding_goedgekeurd')}
+                  disabled={approveStatus === 'approving' || isBusy}
+                >
+                  {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
+                </button>{' '}
+                <button type="button" onClick={() => handleGenerateImage(post.id)} disabled={isBusy}>
+                  Afwijzen
+                </button>
                 {approveStatus === 'error' && <p>{approveError}</p>}
               </div>
             )}
@@ -620,24 +631,19 @@ export default function Contentkalender() {
               </div>
             )}
 
-            {isPendingApproval && (
+            {isPendingApproval && !post.caption_goedgekeurd && (
               <div style={{ marginTop: '12px' }}>
-                {post.caption_goedgekeurd ? (
-                  <p>Caption goedgekeurd.</p>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleApproveOnderdeel(post.id, 'caption_goedgekeurd')}
-                    disabled={approveStatus === 'approving'}
-                  >
-                    {approveStatus === 'approving' ? 'Bezig...' : 'Caption goedkeuren'}
-                  </button>
-                )}{' '}
+                <button
+                  type="button"
+                  onClick={() => handleApproveOnderdeel(post.id, 'caption_goedgekeurd')}
+                  disabled={approveStatus === 'approving'}
+                >
+                  {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
+                </button>{' '}
                 <button type="button" onClick={() => setShowRejectForm((prev) => !prev)}>
                   Afwijzen
                 </button>
                 {approveStatus === 'error' && <p>{approveError}</p>}
-                {approveStatus === 'success' && <p>Goedgekeurd.</p>}
 
                 {showRejectForm && (
                   <form

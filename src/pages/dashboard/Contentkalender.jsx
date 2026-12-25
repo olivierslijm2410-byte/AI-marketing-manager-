@@ -419,6 +419,9 @@ export default function Contentkalender() {
         image_url: imageData.image_url,
         afbeelding_goedgekeurd: false,
       })
+      // De database kan de status hebben teruggezet naar 'wacht_op_goedkeuring'. Haal de volledige post op.
+      const { data: vers } = await supabase.from('posts').select('*').eq('id', postId).single()
+      if (vers) updatePostInState(postId, vers)
       setApproveStatus('idle')
     } catch (err) {
       updatePostInState(postId, { image_status: 'failed', image_error: err.message })

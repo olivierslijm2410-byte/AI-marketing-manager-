@@ -291,11 +291,29 @@ test('regressie: Nederland met een stad erbij wordt geweigerd', () => {
   assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], cities: [{ key: '2409' }] } }, verwachtNL), ['locatie'])
 })
 
-test('regressie: Nederland met regio, postcode of locatietypes wordt geweigerd', () => {
+test('regressie: Nederland met regio of postcode wordt geweigerd', () => {
   const met = (extra) => verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], ...extra } }, verwachtNL)
   assert.deepEqual(met({ regions: [{ key: '3' }] }), ['locatie'])
   assert.deepEqual(met({ zips: [{ key: 'NL:3511' }] }), ['locatie'])
-  assert.deepEqual(met({ location_types: ['home', 'recent'] }), ['locatie'])
+})
+
+test('Nederland met Meta-standaard location_types [home, recent] wordt geaccepteerd', () => {
+  const met = (extra) => verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], ...extra } }, verwachtNL)
+  assert.deepEqual(met({ location_types: ['home', 'recent'] }), [])
+  assert.deepEqual(met({ location_types: ['recent', 'home'] }), [])
+})
+
+test('Nederland met afwijkende location_types wordt geweigerd', () => {
+  const met = (extra) => verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], ...extra } }, verwachtNL)
+  assert.deepEqual(met({ location_types: ['home'] }), ['location_types'])
+  assert.deepEqual(met({ location_types: [] }), ['location_types'])
+  assert.deepEqual(met({ location_types: ['home', 'recent', 'travel_in'] }), ['location_types'])
+})
+
+test('Nederland met location_types plus stad of regio wordt geweigerd', () => {
+  const met = (extra) => verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], location_types: ['home', 'recent'], ...extra } }, verwachtNL)
+  assert.deepEqual(met({ cities: [{ key: '2409' }] }), ['locatie'])
+  assert.deepEqual(met({ regions: [{ key: '3' }] }), ['locatie'])
 })
 
 test('regressie: stad-targeting terwijl Nederland gevraagd is, wordt geweigerd', () => {

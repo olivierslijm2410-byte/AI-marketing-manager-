@@ -132,10 +132,15 @@ export function verifyAdsetTargeting(actual, expected) {
 
   const geo = actual.geo_locations ?? {}
   if (Array.isArray(expected.geo_locations.countries)) {
-    // Land (Nederland): precies countries [NL], geen stad, regio, postcode of locatietypes erbij.
-    const landenSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "countries" && !isLeeg(geo[k]))
+    // Land (Nederland): precies countries [NL], geen stad, regio of postcode erbij.
+    // Meta stuurt bij land-targeting zelf location_types [home, recent] terug. Dat is de standaard, geen extra locatie:
+    // alleen die exacte waarde wordt toegestaan. Alle andere sleutels (stad, regio, postcode) blijven geweigerd.
+    const landenSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "countries" && k !== "location_types" && !isLeeg(geo[k]))
     const landen = Array.isArray(geo.countries) ? geo.countries : null
     if (landenSleutelsAfwijkend || !landen || !setGelijk(landen, expected.geo_locations.countries)) afwijkingen.push("locatie")
+    if (geo.location_types !== undefined && (!Array.isArray(geo.location_types) || !setGelijk(geo.location_types, ["home", "recent"]))) {
+      afwijkingen.push("location_types")
+    }
   } else {
     // Stad: alleen de gevraagde steden, zonder stadsradius, en met precies de gevraagde locatietypes.
     const geoSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "cities" && k !== "location_types" && !isLeeg(geo[k]))

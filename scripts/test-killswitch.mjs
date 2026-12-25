@@ -110,6 +110,8 @@ check("F1: naamscan is verwijderd (geen scan op naam meer)", !("findMetaCampaign
   const r = await pauseOnMeta({ metaId: "111", token: TOKEN, fetchImpl: m.fn })
   check("netwerkfout: resultaat bevat geen token", !JSON.stringify(r).includes(TOKEN))
   check("metaCodeText: alleen code", metaCodeText({ error: { code: 17, message: "geheim" } }) === "Meta-fout, code 17")
+  check("metaCodeText: code + numerieke subcode", metaCodeText({ error: { code: 100, error_subcode: 1487301, message: "geheim" } }) === "Meta-fout, code 100, subcode 1487301")
+  check("metaCodeText: niet-numerieke subcode genegeerd", metaCodeText({ error: { code: 100, error_subcode: "x; DROP" } }) === "Meta-fout, code 100")
 }
 
 // ---------- F3: eigendom uit het register, niet uit de naam ----------

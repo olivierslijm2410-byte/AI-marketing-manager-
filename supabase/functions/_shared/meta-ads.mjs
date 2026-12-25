@@ -11,16 +11,25 @@
 export const META_GRAPH_BASE = "https://graph.facebook.com/v23.0"
 export const META_TIMEOUT_MS = 10_000
 const NUMERIC_CODE = /^\d{1,4}$/
+const NUMERIC_SUBCODE = /^\d{1,8}$/
 
 export function metaCodeOf(body) {
   const code = body?.error?.code
   return NUMERIC_CODE.test(String(code ?? "")) ? Number(code) : null
 }
 
-// Veilige, vaste tekst voor opslag en UI: alleen de code.
+// Numerieke subcode (bv. 1487xxx bij parameterfouten). Geen vrije Meta-tekst.
+export function metaSubcodeOf(body) {
+  const sub = body?.error?.error_subcode
+  return NUMERIC_SUBCODE.test(String(sub ?? "")) ? Number(sub) : null
+}
+
+// Veilige, vaste tekst voor opslag en UI: alleen numerieke code en subcode.
 export function metaCodeText(body) {
   const code = metaCodeOf(body)
-  return code === null ? "Meta-fout, geen code" : `Meta-fout, code ${code}`
+  if (code === null) return "Meta-fout, geen code"
+  const sub = metaSubcodeOf(body)
+  return sub === null ? `Meta-fout, code ${code}` : `Meta-fout, code ${code}, subcode ${sub}`
 }
 
 // Eén Graph-aanroep. Retourneert altijd een gestructureerd resultaat; gooit nooit.

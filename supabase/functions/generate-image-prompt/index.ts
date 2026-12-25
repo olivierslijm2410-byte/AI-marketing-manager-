@@ -247,12 +247,12 @@ Deno.serve(async (req) => {
       return jsonResponse({ error: "Post niet gevonden." }, 404)
     }
 
-    // Stap 3: laatste bedrijfsanalyse voor dit kanaal ophalen (hoogste versie)
-    console.log(`[generate-image-prompt] Stap 3: company_analyses ophalen voor channel_id=${post.channel_id}`)
+    // Stap 3: laatste bedrijfsanalyse van de gebruiker ophalen (hoogste versie). Analyse hoort bij de website, niet bij het kanaal van de post.
+    console.log(`[generate-image-prompt] Stap 3: company_analyses ophalen voor user_id`)
     const { data: analysisRows, error: analysisError } = await supabaseAdmin
       .from("company_analyses")
       .select("id, summary_json, versie, status")
-      .eq("channel_id", post.channel_id)
+      .eq("user_id", post.user_id)
       .order("versie", { ascending: false })
       .limit(1)
 

@@ -416,14 +416,15 @@ export default function Contentkalender() {
     }
   }
 
-  async function handleApprovePost(postId) {
+  // Keurt één onderdeel goed (caption of afbeelding). De post wordt pas 'goedgekeurd' als beide goed zijn.
+  async function handleApproveOnderdeel(postId, veld) {
     setApproveStatus('approving')
     setApproveError('')
 
     try {
       const { data: updated, error } = await supabase
         .from('posts')
-        .update({ status: 'goedgekeurd' })
+        .update({ [veld]: true })
         .eq('id', postId)
         .select()
         .single()
@@ -434,9 +435,26 @@ export default function Contentkalender() {
         return
       }
 
-      updatePostInState(postId, updated)
+      let resultaat = updated
+      if (updated.caption_goedgekeurd && updated.afbeelding_goedgekeurd && updated.status === 'wacht_op_goedkeuring') {
+        const { data: goedgekeurd, error: statusError } = await supabase
+          .from('posts')
+          .update({ status: 'goedgekeurd' })
+          .eq('id', postId)
+          .select()
+          .single()
+
+        if (statusError || !goedgekeurd) {
+          setApproveStatus('error')
+          setApproveError(APPROVE_ERROR_MESSAGE)
+          return
+        }
+        resultaat = goedgekeurd
+        fetchScheduleSuggestion(postId)
+      }
+
+      updatePostInState(postId, resultaat)
       setApproveStatus('success')
-      fetchScheduleSuggestion(postId)
     } catch {
       setApproveStatus('error')
       setApproveError(APPROVE_ERROR_MESSAGE)
@@ -504,6 +522,22 @@ export default function Contentkalender() {
                 Opnieuw genereren
               </button>
             </div>
+            {post.status === 'wacht_op_goedkeuring' && (
+              <div style={{ marginTop: '12px' }}>
+                {post.afbeelding_goedgekeurd ? (
+                  <p>Afbeelding goedgekeurd.</p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleApproveOnderdeel(post.id, 'afbeelding_goedgekeurd')}
+                    disabled={approveStatus === 'approving'}
+                  >
+                    {approveStatus === 'approving' ? 'Bezig...' : 'Afbeelding goedkeuren'}
+                  </button>
+                )}
+                {approveStatus === 'error' && <p>{approveError}</p>}
+              </div>
+            )}
           </div>
         ) : post.image_status === 'failed' ? (
           <div>
@@ -588,18 +622,22 @@ export default function Contentkalender() {
 
             {isPendingApproval && (
               <div style={{ marginTop: '12px' }}>
-                <button
-                  type="button"
-                  onClick={() => handleApprovePost(post.id)}
-                  disabled={approveStatus === 'approving'}
-                >
-                  {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
-                </button>{' '}
+                {post.caption_goedgekeurd ? (
+                  <p>Caption goedgekeurd.</p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleApproveOnderdeel(post.id, 'caption_goedgekeurd')}
+                    disabled={approveStatus === 'approving'}
+                  >
+                    {approveStatus === 'approving' ? 'Bezig...' : 'Caption goedkeuren'}
+                  </button>
+                )}{' '}
                 <button type="button" onClick={() => setShowRejectForm((prev) => !prev)}>
                   Afwijzen
                 </button>
                 {approveStatus === 'error' && <p>{approveError}</p>}
-                {approveStatus === 'success' && <p>Post goedgekeurd.</p>}
+                {approveStatus === 'success' && <p>Goedgekeurd.</p>}
 
                 {showRejectForm && (
                   <form

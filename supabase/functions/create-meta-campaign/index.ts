@@ -456,6 +456,9 @@ serveWithSentry("create-meta-campaign", async (req) => {
     const setRes = await metaRequest({ method: "GET", path: `/${adSetId}`, params: { fields: "targeting" }, token })
     const afwijkingen = setRes.kind === "ok" ? verifyAdsetTargeting(setRes.body?.targeting, expectedTargeting) : ["meta_leesfout"]
     if (afwijkingen.length > 0) {
+      // Diagnose: alleen de NAMEN van de teruggelezen geo-sleutels en de afwijkingen, nooit de waarden.
+      const teruggelezenGeo = setRes.kind === "ok" ? Object.keys(setRes.body?.targeting?.geo_locations ?? {}) : []
+      console.error(`targeting_onbevestigd: afwijkingen=${afwijkingen.join(",")} geo_sleutels=${teruggelezenGeo.join(",") || "geen"}`)
       return mislukt(
         `targeting_onbevestigd (${afwijkingen.join(",")})`,
         [

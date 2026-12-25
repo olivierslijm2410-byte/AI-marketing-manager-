@@ -12,6 +12,7 @@ import {
   budgetToCents,
   validateBudgets,
   verifySpendCap,
+  isNederlandLand,
 } from '../supabase/functions/_shared/meta-targeting.mjs'
 
 const geldig = { locatie: 'Utrecht', leeftijd_min: 25, leeftijd_max: 45, interesses: ['koffie'] }
@@ -247,4 +248,66 @@ test('normale Meta-plaatsingsvelden blijven toegestaan', () => {
 
 test('niet-neutrale velden buiten de lijst blijven een afwijking', () => {
   assert.deepEqual(verifyAdsetTargeting({ ...kopie(), custom_audiences: [{ id: '1' }] }, verwacht), ['extra_regel:custom_audiences'])
+})
+
+// ---- Nederland als land: countries NL, geen stadszoekactie, strikte verificatie ----
+const NL_RESOLVED = { geo: { kind: 'land', countries: ['NL'], name: 'Nederland' }, interests: [{ id: '6003', name: 'Koffie' }] }
+const verwachtNL = buildAdsetTargeting(parseTargeting({ ...geldig, locatie: 'Nederland' }), NL_RESOLVED)
+const kopieNL = () => structuredClone(verwachtNL)
+
+test('isNederlandLand herkent exact Nederland, niet een mengvorm', () => {
+  assert.equal(isNederlandLand('Nederland'), true)
+  assert.equal(isNederlandLand('  nederland  '), true)
+  assert.equal(isNederlandLand('Nederland, Utrecht'), false)
+  assert.equal(isNederlandLand('Utrecht'), false)
+  assert.equal(isNederlandLand('Nederland Zuid'), false)
+})
+
+test('Nederland wordt als land opgelost zonder stadszoekactie bij Meta', async () => {
+  const aanroepen = []
+  const search = async (type, q) => { aanroepen.push([type, q]); return type === 'adinterest' ? [{ id: '6003', name: 'Koffie' }] : [] }
+  const r = await resolveTargeting(parseTargeting({ ...geldig, locatie: 'Nederland' }), search)
+  assert.deepEqual(r.geo, { kind: 'land', countries: ['NL'], name: 'Nederland' })
+  assert.deepEqual(aanroepen.map(([t]) => t), ['adinterest'], 'alleen interesses worden opgezocht')
+})
+
+test('Nederland maakt geo_locations countries NL, zonder steden of locatietypes', () => {
+  assert.deepEqual(verwachtNL.geo_locations, { countries: ['NL'] })
+})
+
+test('regressie: exact Nederland wordt geaccepteerd', () => {
+  assert.deepEqual(verifyAdsetTargeting(kopieNL(), verwachtNL), [])
+})
+
+test('regressie: Nederland met extra land wordt geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL', 'BE'] } }, verwachtNL), ['locatie'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['BE'] } }, verwachtNL), ['locatie'])
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['nl'] } }, verwachtNL), ['locatie'], 'kleine letters zijn geen bevestiging')
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: {} }, verwachtNL), ['locatie'], 'ontbrekende countries')
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: 'NL' } }, verwachtNL), ['locatie'], 'tekst i.p.v. lijst')
+})
+
+test('regressie: Nederland met een stad erbij wordt geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], cities: [{ key: '2409' }] } }, verwachtNL), ['locatie'])
+})
+
+test('regressie: Nederland met regio, postcode of locatietypes wordt geweigerd', () => {
+  const met = (extra) => verifyAdsetTargeting({ ...kopieNL(), geo_locations: { countries: ['NL'], ...extra } }, verwachtNL)
+  assert.deepEqual(met({ regions: [{ key: '3' }] }), ['locatie'])
+  assert.deepEqual(met({ zips: [{ key: 'NL:3511' }] }), ['locatie'])
+  assert.deepEqual(met({ location_types: ['home', 'recent'] }), ['locatie'])
+})
+
+test('regressie: stad-targeting terwijl Nederland gevraagd is, wordt geweigerd', () => {
+  const alleenStad = { ...kopieNL(), geo_locations: { cities: [{ key: '2409' }], location_types: ['home', 'recent'] } }
+  assert.deepEqual(verifyAdsetTargeting(alleenStad, verwachtNL), ['locatie'])
+})
+
+test('regressie: Nederland-targeting terwijl een stad gevraagd is, wordt geweigerd', () => {
+  assert.deepEqual(verifyAdsetTargeting({ ...kopie(), geo_locations: { countries: ['NL'] } }, verwacht), ['locatie', 'location_types'])
+})
+
+test('regressie: "Nederland, Utrecht" (gemengd) wordt niet als land of stad opgelost', async () => {
+  const search = async (type) => (type === 'adgeolocation' ? [{ key: '2409', name: 'Utrecht', country_code: 'NL' }] : [])
+  await assert.rejects(resolveTargeting(parseTargeting({ ...geldig, locatie: 'Nederland, Utrecht' }), search), /locatie_onbekend/)
 })

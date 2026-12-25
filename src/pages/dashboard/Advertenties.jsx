@@ -354,6 +354,9 @@ function ProposalEditor({ campaign, onSave, onCancel }) {
       <p><label>Lifetime-budget (€) <input type="number" min="0.01" step="0.01" value={lifetime} onChange={(e) => setLifetime(e.target.value)} required /></label></p>
       <p><label>Dagbudget (€) <input type="number" min="0.01" step="0.01" value={daily} onChange={(e) => setDaily(e.target.value)} required /></label></p>
       <p><label>Locatie <input value={location} onChange={(e) => setLocation(e.target.value)} maxLength={120} required /></label></p>
+      <p>{location.trim().toLowerCase() === 'nederland'
+        ? 'Heel Nederland wordt getarget (alle vestigingen).'
+        : 'Typ "Nederland" voor heel Nederland, of een exacte Nederlandse stad.'}</p>
       <p><label>Leeftijd vanaf <input type="number" min="18" max="65" step="1" value={minAge} onChange={(e) => setMinAge(e.target.value)} required /></label></p>
       <p><label>Leeftijd tot <input type="number" min="18" max="65" step="1" value={maxAge} onChange={(e) => setMaxAge(e.target.value)} required /></label></p>
       <p><label>Interesses, gescheiden door komma's <input value={interests} onChange={(e) => setInterests(e.target.value)} /></label></p>

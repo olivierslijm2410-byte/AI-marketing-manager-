@@ -34,6 +34,15 @@ export function parseTargeting(targeting) {
   }
 }
 
+// Land-targeting: de exacte invoer "Nederland" target heel Nederland (alle vestigingen), via countries: ["NL"].
+const LAND_NAAM = "nederland"
+const LAND_CODE = "NL"
+
+/** True als de locatie-invoer exact het land Nederland is (hoofdletterongevoelig, zonder extra delen). */
+export function isNederlandLand(locatie) {
+  return String(locatie).trim().toLowerCase() === LAND_NAAM
+}
+
 /** Kiest uit Meta-zoekresultaten een exacte naam-match in Nederland. Geen match: null. */
 export function pickGeoLocation(results, query) {
   const q = String(query).trim().toLowerCase()
@@ -57,9 +66,10 @@ export function pickInterest(results, query) {
  * Gooit "locatie_onbekend" of "interesse_onbekend" bij geen exacte match.
  */
 export async function resolveTargeting(parsed, search) {
-  const geoResults = await search("adgeolocation", parsed.locatie)
-  const geo = pickGeoLocation(geoResults, parsed.locatie)
-  if (!geo) throw new Error("locatie_onbekend")
+  // "Nederland" is een land, geen stad: geen zoekactie bij Meta nodig, de code NL is vast.
+  const geo = isNederlandLand(parsed.locatie)
+    ? { kind: "land", countries: [LAND_CODE], name: "Nederland" }
+    : await resolveStad(parsed.locatie, search)
 
   const interests = []
   for (const naam of parsed.interesses) {
@@ -71,13 +81,23 @@ export async function resolveTargeting(parsed, search) {
   return { geo, interests }
 }
 
+async function resolveStad(locatie, search) {
+  const geoResults = await search("adgeolocation", locatie)
+  const geo = pickGeoLocation(geoResults, locatie)
+  if (!geo) throw new Error("locatie_onbekend")
+  return { kind: "stad", ...geo }
+}
+
 /**
  * Bouwt het Meta-targetingobject. Alle interesses zitten in ÉÉN groep (binnen een groep geldt OR);
  * er is precies één groep of geen. Locatie is een stad met woon- en recente locatie, zonder radius.
  */
 export function buildAdsetTargeting(parsed, resolved) {
+  const geo_locations = resolved.geo.kind === "land"
+    ? { countries: [...resolved.geo.countries] }
+    : { cities: [{ key: resolved.geo.key }], location_types: [...LOCATION_TYPES] }
   const targeting = {
-    geo_locations: { cities: [{ key: resolved.geo.key }], location_types: [...LOCATION_TYPES] },
+    geo_locations,
     age_min: parsed.leeftijdMin,
     age_max: parsed.leeftijdMax,
     targeting_automation: { ...TARGETING_AUTOMATION },
@@ -110,17 +130,24 @@ export function verifyAdsetTargeting(actual, expected) {
   if (actual.age_min !== expected.age_min) afwijkingen.push("age_min")
   if (actual.age_max !== expected.age_max) afwijkingen.push("age_max")
 
-  // Locatie: alleen de gevraagde steden, zonder stadsradius, en met precies de gevraagde locatietypes.
   const geo = actual.geo_locations ?? {}
-  const geoSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "cities" && k !== "location_types" && !isLeeg(geo[k]))
-  const steden = geo.cities ?? []
-  const stadSleutelsAfwijkend = steden.some((c) => c?.radius !== undefined || c?.distance_unit !== undefined)
-  const gotCities = steden.map((c) => c?.key)
-  const wantCities = expected.geo_locations.cities.map((c) => c.key)
-  if (geoSleutelsAfwijkend || stadSleutelsAfwijkend || !setGelijk(gotCities, wantCities)) afwijkingen.push("locatie")
-  // location_types is verplicht: ontbrekend, null, leeg of afwijkend = onbevestigd (volgorde maakt niet uit).
-  if (!Array.isArray(geo.location_types) || !setGelijk(geo.location_types, expected.geo_locations.location_types)) {
-    afwijkingen.push("location_types")
+  if (Array.isArray(expected.geo_locations.countries)) {
+    // Land (Nederland): precies countries [NL], geen stad, regio, postcode of locatietypes erbij.
+    const landenSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "countries" && !isLeeg(geo[k]))
+    const landen = Array.isArray(geo.countries) ? geo.countries : null
+    if (landenSleutelsAfwijkend || !landen || !setGelijk(landen, expected.geo_locations.countries)) afwijkingen.push("locatie")
+  } else {
+    // Stad: alleen de gevraagde steden, zonder stadsradius, en met precies de gevraagde locatietypes.
+    const geoSleutelsAfwijkend = Object.keys(geo).some((k) => k !== "cities" && k !== "location_types" && !isLeeg(geo[k]))
+    const steden = geo.cities ?? []
+    const stadSleutelsAfwijkend = steden.some((c) => c?.radius !== undefined || c?.distance_unit !== undefined)
+    const gotCities = steden.map((c) => c?.key)
+    const wantCities = expected.geo_locations.cities.map((c) => c.key)
+    if (geoSleutelsAfwijkend || stadSleutelsAfwijkend || !setGelijk(gotCities, wantCities)) afwijkingen.push("locatie")
+    // location_types is verplicht: ontbrekend, null, leeg of afwijkend = onbevestigd (volgorde maakt niet uit).
+    if (!Array.isArray(geo.location_types) || !setGelijk(geo.location_types, expected.geo_locations.location_types)) {
+      afwijkingen.push("location_types")
+    }
   }
 
   // Interesses: precies één groep (of geen als er geen interesses zijn), met precies de gevraagde interesses.

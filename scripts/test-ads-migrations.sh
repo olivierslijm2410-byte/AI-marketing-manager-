@@ -35,6 +35,7 @@ MIGRATIONS=(
   "$ROOT/supabase/migrations/20261223170000_ads_atomic_approval.sql"
   "$ROOT/supabase/migrations/20261223180000_meta_object_verwijdering.sql"
   "$ROOT/supabase/migrations/20261223190000_meta_verwijdering_gestart.sql"
+  "$ROOT/supabase/migrations/20261225120000_ads_campaign_updated_at.sql"
 )
 
 echo "== Migraties (eerste keer)"
@@ -60,6 +61,9 @@ echo "== Regressietests atomische goedkeuring (A1-A10)"
 
 echo "== Regressietests verwijderstatus (R1-R7)"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-meta-deletion-regression.sql"
+echo "== Regressietests updated_at (U1-U4)"
+"${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-updated-at-regression.sql"
+
 echo "== Regressietest cleanup-markering (G1)"
 "${PSQL[@]}" -d "$DB_NAME" -f "$ROOT/scripts/sql/ads-verwijdering-gestart-regression.sql"
 

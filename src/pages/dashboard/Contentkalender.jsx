@@ -573,6 +573,19 @@ export default function Contentkalender() {
             <p style={{ whiteSpace: 'pre-wrap' }}>{post.caption}</p>
             {post.hashtags && <p style={{ fontSize: '0.85em', color: 'var(--text)' }}>{post.hashtags}</p>}
 
+            {!['gepland', 'geplaatst'].includes(post.status) && (
+              <div style={{ marginTop: '12px' }}>
+                <button
+                  type="button"
+                  onClick={() => handleGenerateCaption(post.id)}
+                  disabled={generateStatus === 'generating'}
+                >
+                  {generateStatus === 'generating' ? 'Bezig met genereren...' : 'Opnieuw genereren'}
+                </button>
+                {generateStatus === 'error' && <p>{generateError}</p>}
+              </div>
+            )}
+
             {isPendingApproval && (
               <div style={{ marginTop: '12px' }}>
                 <button
@@ -626,7 +639,14 @@ export default function Contentkalender() {
   }
 
   function renderScheduleSection(post) {
-    if (post.status !== 'goedgekeurd' && post.status !== 'gepland') return null
+    if (post.status !== 'goedgekeurd' && post.status !== 'gepland') {
+      return (
+        <div style={{ marginTop: '12px' }}>
+          <h3>Planning</h3>
+          <p>Keur eerst de caption en afbeelding goed om in te plannen.</p>
+        </div>
+      )
+    }
 
     return (
       <div style={{ marginTop: '12px' }}>

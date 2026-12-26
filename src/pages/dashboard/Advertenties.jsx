@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
-import { killUiAfterDeactivate } from '../../lib/killswitchUi'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { killPauseMessage, killUiAfterDeactivate } from '../../lib/killswitchUi'
+import { Link, useSearchParams } from 'react-router-dom'
 import { supabase } from '../../supabaseClient'
 import { useAuth } from '../../context/useAuth'
 
@@ -500,6 +500,9 @@ function AdCampaignCard({ campaign, onRequestApproval, onOpenModal, onCreateOnMe
 
 export default function Advertenties() {
   const { user } = useAuth()
+  const [searchParams] = useSearchParams()
+  // Post uit de URL (vanuit de Contentkalender), eenmalig bij het laden van de pagina gebruikt.
+  const preselectPostIdRef = useRef(searchParams.get('post') ?? '')
   const [loading, setLoading] = useState(true)
   const [instagramChannel, setInstagramChannel] = useState(null)
   const [posts, setPosts] = useState([])
@@ -594,6 +597,10 @@ export default function Advertenties() {
           if (cancelled) return
           if (postsResult.error || campaignsResult.error) throw postsResult.error ?? campaignsResult.error
           setPosts(postsResult.data ?? [])
+          const gekozen = preselectPostIdRef.current
+          if (gekozen && (postsResult.data ?? []).some((post) => post.id === gekozen)) {
+            setSelectedPostId(gekozen)
+          }
           setCampaigns(campaignsResult.data ?? [])
         }
       } catch {
@@ -796,7 +803,7 @@ export default function Advertenties() {
         {killStep === 'pausing' && <p>Bezig met pauzeren...</p>}
         {killStep === 'done' && (
           <p>
-            {killPausedCount} campagne{killPausedCount === 1 ? '' : "'s"} gepauzeerd.
+            {killPauseMessage(killPausedCount)}
           </p>
         )}
         {killStep === 'error' && (

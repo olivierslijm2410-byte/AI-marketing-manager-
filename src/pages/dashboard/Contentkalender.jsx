@@ -2,6 +2,13 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { supabase } from '../../supabaseClient'
 import { useAuth } from '../../context/useAuth'
+import {
+  approvePatch,
+  planningGate,
+  regenerateResetPatch,
+  rejectCaptionPatch,
+  rejectImagePatch,
+} from '../../lib/contentGate'
 
 const GENERATE_ERROR_MESSAGE = 'Genereren mislukt, probeer opnieuw.'
 const APPROVE_ERROR_MESSAGE = 'Goedkeuren mislukt, probeer opnieuw.'
@@ -193,11 +200,29 @@ export default function Contentkalender() {
       if (post.scheduled_at) {
         setScheduleInput(toDatetimeLocalValue(post.scheduled_at))
         setScheduleStatus('ready')
-      } else if (post.status === 'goedgekeurd') {
-        // Nog geen voorstel bekend (bv. na page-reload) — alsnog ophalen.
-        fetchScheduleSuggestion(postId)
       }
     }
+  }
+
+  // Planning wordt pas na een bewuste klik op "Planning voorstellen" opgehaald.
+  function handleProposeSchedule(post) {
+    setScheduleWarning('')
+    const gate = planningGate(post)
+    if (!gate.ok) {
+      setScheduleWarning(gate.message)
+      return
+    }
+    if (post.status === 'goedgekeurd') {
+      fetchScheduleSuggestion(post.id)
+      return
+    }
+    // Al gepland: het bestaande tijdstip tonen; wijzigen gaat via de bevestigknop.
+    setScheduleInput(toDatetimeLocalValue(post.scheduled_at))
+    setScheduleStatus('ready')
+  }
+
+  async function persistPatch(postId, patch) {
+    return supabase.from('posts').update(patch).eq('id', postId)
   }
 
   async function fetchScheduleSuggestion(postId) {
@@ -331,8 +356,9 @@ export default function Contentkalender() {
         caption: data.caption,
         hashtags: data.hashtags,
         status: data.status,
-        caption_goedgekeurd: false,
+        ...regenerateResetPatch('caption'),
       })
+      await persistPatch(postId, regenerateResetPatch('caption'))
       setApproveStatus('idle')
       setGenerateStatus('idle')
     } catch {
@@ -417,8 +443,9 @@ export default function Contentkalender() {
       updatePostInState(postId, {
         image_status: imageData.image_status,
         image_url: imageData.image_url,
-        afbeelding_goedgekeurd: false,
+        ...regenerateResetPatch('afbeelding'),
       })
+      await persistPatch(postId, regenerateResetPatch('afbeelding'))
       // De database kan de status hebben teruggezet naar 'wacht_op_goedkeuring'. Haal de volledige post op.
       const { data: vers } = await supabase.from('posts').select('*').eq('id', postId).single()
       if (vers) updatePostInState(postId, vers)
@@ -438,7 +465,7 @@ export default function Contentkalender() {
     try {
       const { data: updated, error } = await supabase
         .from('posts')
-        .update({ [veld]: true })
+        .update(approvePatch(veld))
         .eq('id', postId)
         .select()
         .single()
@@ -464,7 +491,6 @@ export default function Contentkalender() {
           return
         }
         resultaat = goedgekeurd
-        fetchScheduleSuggestion(postId)
       }
 
       updatePostInState(postId, resultaat)
@@ -483,33 +509,38 @@ export default function Contentkalender() {
     setRejectStatus('rejecting')
     setRejectError('')
 
-    try {
-      const { error: updateError } = await supabase
-        .from('posts')
-        .update({ rejection_reason: reason })
-        .eq('id', postId)
+    // Alleen de afwijzing vastleggen. Nieuwe caption ontstaat pas bij een bewuste klik op "Opnieuw genereren".
+    const patch = rejectCaptionPatch(reason)
+    const { error: updateError } = await persistPatch(postId, patch)
 
-      if (updateError) {
-        setRejectStatus('error')
-        setRejectError(REJECT_ERROR_MESSAGE)
-        return
-      }
-
-      const data = await callGenerateCopy(postId)
-      updatePostInState(postId, {
-        caption: data.caption,
-        hashtags: data.hashtags,
-        status: data.status,
-        rejection_reason: reason,
-        caption_goedgekeurd: false,
-      })
-      setRejectStatus('idle')
-      setShowRejectForm(false)
-      setRejectReasonInput('')
-    } catch {
+    if (updateError) {
       setRejectStatus('error')
       setRejectError(REJECT_ERROR_MESSAGE)
+      return
     }
+
+    updatePostInState(postId, patch)
+    setRejectStatus('idle')
+    setShowRejectForm(false)
+    setRejectReasonInput('')
+  }
+
+  // Afwijzen van de afbeelding zet alleen de vlag. Geen reden vereist en geen nieuwe generatie.
+  async function handleRejectImage(postId) {
+    setApproveStatus('approving')
+    setApproveError('')
+
+    const patch = rejectImagePatch()
+    const { error: updateError } = await persistPatch(postId, patch)
+
+    if (updateError) {
+      setApproveStatus('error')
+      setApproveError(REJECT_ERROR_MESSAGE)
+      return
+    }
+
+    updatePostInState(postId, patch)
+    setApproveStatus('idle')
   }
 
   function renderImageSection(post) {
@@ -539,16 +570,22 @@ export default function Contentkalender() {
             </div>
             {post.status === 'wacht_op_goedkeuring' && !post.afbeelding_goedgekeurd && (
               <div style={{ marginTop: '12px' }}>
-                <button
-                  type="button"
-                  onClick={() => handleApproveOnderdeel(post.id, 'afbeelding_goedgekeurd')}
-                  disabled={approveStatus === 'approving' || isBusy}
-                >
-                  {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
-                </button>{' '}
-                <button type="button" onClick={() => handleGenerateImage(post.id)} disabled={isBusy}>
-                  Afwijzen
-                </button>
+                {post.afbeelding_afgewezen ? (
+                  <p>Afbeelding afgewezen. Genereer hem opnieuw en keur hem daarna goed.</p>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleApproveOnderdeel(post.id, 'afbeelding_goedgekeurd')}
+                      disabled={approveStatus === 'approving' || isBusy}
+                    >
+                      {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
+                    </button>{' '}
+                    <button type="button" onClick={() => handleRejectImage(post.id)} disabled={approveStatus === 'approving' || isBusy}>
+                      Afwijzen
+                    </button>
+                  </>
+                )}
                 {approveStatus === 'error' && <p>{approveError}</p>}
               </div>
             )}
@@ -636,16 +673,22 @@ export default function Contentkalender() {
 
             {isPendingApproval && !post.caption_goedgekeurd && (
               <div style={{ marginTop: '12px' }}>
-                <button
-                  type="button"
-                  onClick={() => handleApproveOnderdeel(post.id, 'caption_goedgekeurd')}
-                  disabled={approveStatus === 'approving'}
-                >
-                  {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
-                </button>{' '}
-                <button type="button" onClick={() => setShowRejectForm((prev) => !prev)}>
-                  Afwijzen
-                </button>
+                {post.caption_afgewezen ? (
+                  <p>Caption afgewezen. Genereer hem opnieuw en keur hem daarna goed.</p>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleApproveOnderdeel(post.id, 'caption_goedgekeurd')}
+                      disabled={approveStatus === 'approving'}
+                    >
+                      {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
+                    </button>{' '}
+                    <button type="button" onClick={() => setShowRejectForm((prev) => !prev)}>
+                      Afwijzen
+                    </button>
+                  </>
+                )}
                 {approveStatus === 'error' && <p>{approveError}</p>}
 
                 {showRejectForm && (
@@ -667,9 +710,7 @@ export default function Contentkalender() {
                       type="submit"
                       disabled={rejectStatus === 'rejecting' || rejectReasonInput.trim() === ''}
                     >
-                      {rejectStatus === 'rejecting'
-                        ? 'Bezig met afwijzen... (dit kan 10-30 seconden duren)'
-                        : 'Verstuur en genereer nieuwe caption'}
+                      {rejectStatus === 'rejecting' ? 'Bezig...' : 'Sla afwijzing op'}
                     </button>
                     {rejectStatus === 'error' && <p>{rejectError}</p>}
                   </form>
@@ -681,27 +722,30 @@ export default function Contentkalender() {
 
         {renderImageSection(post)}
         {renderScheduleSection(post)}
+
+        {['goedgekeurd', 'geplaatst'].includes(post.status) && (
+          <div style={{ marginTop: '12px' }}>
+            <Link to={`/dashboard/advertenties?post=${post.id}`}>Maak advertentievoorstel</Link>
+          </div>
+        )}
       </div>
     )
   }
 
   function renderScheduleSection(post) {
-    if (post.status !== 'goedgekeurd' && post.status !== 'gepland') {
-      return (
-        <div style={{ marginTop: '12px' }}>
-          <h3>Planning</h3>
-          <p>Keur eerst de caption en afbeelding goed om in te plannen.</p>
-        </div>
-      )
-    }
-
     return (
       <div style={{ marginTop: '12px' }}>
         <h3>Planning</h3>
 
-        {scheduleStatus === 'suggesting' && <p>Voorstel voor tijdstip wordt opgehaald...</p>}
+        <button
+          type="button"
+          onClick={() => handleProposeSchedule(post)}
+          disabled={scheduleStatus === 'suggesting' || scheduleStatus === 'confirming'}
+        >
+          {scheduleStatus === 'suggesting' ? 'Voorstel wordt opgehaald...' : 'Planning voorstellen'}
+        </button>
 
-        {scheduleWarning && <p role="alert">{scheduleWarning}</p>}
+        {scheduleWarning && <p role="alert" style={{ marginTop: '8px' }}>{scheduleWarning}</p>}
 
         {scheduleStatus === 'error' && (
           <div>

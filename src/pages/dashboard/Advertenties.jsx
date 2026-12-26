@@ -585,7 +585,7 @@ export default function Advertenties() {
               .from('posts')
               .select('id, topic, caption, status')
               .eq('channel_id', channel.id)
-              .in('status', ['goedgekeurd', 'geplaatst'])
+              .in('status', ['gepland', 'geplaatst'])
               .order('created_at', { ascending: false }),
             supabase
               .from('ads_campaigns')
@@ -823,8 +823,8 @@ export default function Advertenties() {
       return (
         <div style={formStyle}>
           <p>
-            Nog geen goedgekeurde of geplaatste posts beschikbaar om een advertentie op te baseren. Keur eerst
-            content goed op de <Link to="/dashboard/contentkalender">Contentkalender-pagina</Link>.
+            Nog geen ingeplande of geplaatste posts beschikbaar om een advertentie op te baseren. Plan eerst
+            content in op de <Link to="/dashboard/contentkalender">Contentkalender-pagina</Link>.
           </p>
         </div>
       )

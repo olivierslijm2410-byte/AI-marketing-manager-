@@ -108,6 +108,8 @@ export default function Contentkalender() {
 
   const [showRejectForm, setShowRejectForm] = useState(false)
   const [rejectReasonInput, setRejectReasonInput] = useState('')
+  const [showImageRejectForm, setShowImageRejectForm] = useState(false)
+  const [imageRejectReasonInput, setImageRejectReasonInput] = useState('')
   const [rejectStatus, setRejectStatus] = useState('idle')
   const [rejectError, setRejectError] = useState('')
 
@@ -186,6 +188,8 @@ export default function Contentkalender() {
     setApproveError('')
     setShowRejectForm(false)
     setRejectReasonInput('')
+    setShowImageRejectForm(false)
+    setImageRejectReasonInput('')
     setRejectStatus('idle')
     setRejectError('')
     setScheduleStatus('idle')
@@ -525,12 +529,12 @@ export default function Contentkalender() {
     setRejectReasonInput('')
   }
 
-  // Afwijzen van de afbeelding zet alleen de vlag. Geen reden vereist en geen nieuwe generatie.
-  async function handleRejectImage(postId) {
+  // Afwijzen van de afbeelding zet alleen de vlag en de reden. Er wordt niets gegenereerd.
+  async function handleRejectImage(postId, reason) {
     setApproveStatus('approving')
     setApproveError('')
 
-    const patch = rejectImagePatch()
+    const patch = rejectImagePatch(reason)
     const { error: updateError } = await persistPatch(postId, patch)
 
     if (updateError) {
@@ -541,6 +545,8 @@ export default function Contentkalender() {
 
     updatePostInState(postId, patch)
     setApproveStatus('idle')
+    setShowImageRejectForm(false)
+    setImageRejectReasonInput('')
   }
 
   function renderImageSection(post) {
@@ -581,12 +587,44 @@ export default function Contentkalender() {
                     >
                       {approveStatus === 'approving' ? 'Bezig...' : 'Goedkeuren'}
                     </button>{' '}
-                    <button type="button" onClick={() => handleRejectImage(post.id)} disabled={approveStatus === 'approving' || isBusy}>
+                    <button
+                      type="button"
+                      onClick={() => setShowImageRejectForm((prev) => !prev)}
+                      disabled={approveStatus === 'approving' || isBusy}
+                    >
                       Afwijzen
                     </button>
                   </>
                 )}
                 {approveStatus === 'error' && <p>{approveError}</p>}
+
+                {showImageRejectForm && !post.afbeelding_afgewezen && (
+                  <form
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      const reason = imageRejectReasonInput.trim()
+                      if (reason) handleRejectImage(post.id, reason)
+                    }}
+                    style={{ marginTop: '12px' }}
+                  >
+                    <label htmlFor={`afbeelding_reden_${post.id}`}>Wat moet er aan de afbeelding beter?</label>
+                    <br />
+                    <textarea
+                      id={`afbeelding_reden_${post.id}`}
+                      value={imageRejectReasonInput}
+                      onChange={(event) => setImageRejectReasonInput(event.target.value)}
+                      rows={3}
+                      style={{ width: '100%', marginTop: '8px' }}
+                    />
+                    <br />
+                    <button
+                      type="submit"
+                      disabled={approveStatus === 'approving' || imageRejectReasonInput.trim() === ''}
+                    >
+                      {approveStatus === 'approving' ? 'Bezig...' : 'Sla afwijzing op'}
+                    </button>
+                  </form>
+                )}
               </div>
             )}
           </div>
@@ -723,7 +761,7 @@ export default function Contentkalender() {
         {renderImageSection(post)}
         {renderScheduleSection(post)}
 
-        {['goedgekeurd', 'geplaatst'].includes(post.status) && (
+        {['gepland', 'geplaatst'].includes(post.status) && (
           <div style={{ marginTop: '12px' }}>
             <Link to={`/dashboard/advertenties?post=${post.id}`}>Maak advertentievoorstel</Link>
           </div>

@@ -80,8 +80,12 @@ test("afwijzen zet alleen de afwijzingsvlag en genereert niets", () => {
   assert.equal("caption" in caption, false)
   assert.equal("image_url" in caption, false)
 
-  const afbeelding = rejectImagePatch()
-  assert.deepEqual(afbeelding, { afbeelding_goedgekeurd: false, afbeelding_afgewezen: true })
+  const afbeelding = rejectImagePatch("kleuren te fel")
+  assert.deepEqual(afbeelding, {
+    afbeelding_goedgekeurd: false,
+    afbeelding_afgewezen: true,
+    afbeelding_afwijs_reden: "kleuren te fel",
+  })
   assert.equal("image_url" in afbeelding, false)
   assert.equal("image_status" in afbeelding, false)
 })
@@ -90,7 +94,11 @@ test("goedkeuren en opnieuw genereren wissen de afwijzing van dat onderdeel", ()
   assert.deepEqual(approvePatch("caption_goedgekeurd"), { caption_goedgekeurd: true, caption_afgewezen: false })
   assert.deepEqual(approvePatch("afbeelding_goedgekeurd"), { afbeelding_goedgekeurd: true, afbeelding_afgewezen: false })
   assert.deepEqual(regenerateResetPatch("caption"), { caption_goedgekeurd: false, caption_afgewezen: false })
-  assert.deepEqual(regenerateResetPatch("afbeelding"), { afbeelding_goedgekeurd: false, afbeelding_afgewezen: false })
+  assert.deepEqual(regenerateResetPatch("afbeelding"), {
+    afbeelding_goedgekeurd: false,
+    afbeelding_afgewezen: false,
+    afbeelding_afwijs_reden: null,
+  })
 })
 
 test("noodstop: zonder campagnes een duidelijke melding, niet '0 gepauzeerd'", () => {
@@ -110,8 +118,8 @@ test("Contentkalender: de afwijs-handlers roepen geen generatie aan", () => {
     assert.doesNotMatch(body, /callGenerate|handleGenerate|generate-/, `${naam} genereert nieuwe content`)
   }
 
-  // De Afwijzen-knop van de afbeelding moet handleRejectImage aanroepen, niet de generator.
-  assert.match(bron, /onClick=\{\(\) => handleRejectImage\(post\.id\)\}/)
+  // Het afbeelding-afwijsformulier moet handleRejectImage aanroepen met de reden, niet de generator.
+  assert.match(bron, /if \(reason\) handleRejectImage\(post\.id, reason\)/)
   assert.doesNotMatch(bron, /Afwijzen[\s\S]{0,120}handleGenerateImage/)
 })
 

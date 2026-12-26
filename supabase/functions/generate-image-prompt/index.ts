@@ -18,6 +18,8 @@ concrete Engelstalige prompt voor een AI image-generation model (Flux).
 Input die je ontvangt:
 - onderwerp, kernboodschap, sfeer, format (aspect ratio), wat_niet_in_beeld
 - doelgroep, tone_of_voice, branche (context van het bedrijf)
+- afwijzing_reden (alleen aanwezig na afwijzing): wat er aan de vorige afbeelding niet goed was.
+  Verwerk die reden expliciet in de nieuwe prompt, zodat de nieuwe afbeelding het probleem oplost.
 
 Regels:
 - Schrijf de prompt ALTIJD in het Engels, ongeacht de taal van de input
@@ -59,6 +61,7 @@ interface PostRow {
   angle: string | null
   hook_direction: string | null
   cta_goal: string | null
+  afbeelding_afwijs_reden: string | null
 }
 
 interface CompanyAnalysisRow {
@@ -81,6 +84,7 @@ interface CreativeBrief {
   doelgroep: string | null
   tone_of_voice: string | null
   branche: string | null
+  afwijzing_reden?: string
 }
 
 interface ImagePromptResult {
@@ -235,7 +239,7 @@ Deno.serve(async (req) => {
     console.log(`[generate-image-prompt] Stap 2: posts ophalen voor post_id=${post_id}`)
     const { data: post, error: postError } = await supabaseAdmin
       .from("posts")
-      .select("id, user_id, channel_id, funnel_stage, format, topic, angle, hook_direction, cta_goal")
+      .select("id, user_id, channel_id, funnel_stage, format, topic, angle, hook_direction, cta_goal, afbeelding_afwijs_reden")
       .eq("id", post_id)
       .eq("user_id", user.id)
       .maybeSingle<PostRow>()
@@ -299,6 +303,7 @@ Deno.serve(async (req) => {
       doelgroep: extractWaarde(latestAnalysis.summary_json.doelgroep),
       tone_of_voice: extractWaarde(latestAnalysis.summary_json.tone_of_voice),
       branche: profile?.branche ?? null,
+      ...(post.afbeelding_afwijs_reden?.trim() ? { afwijzing_reden: post.afbeelding_afwijs_reden.trim() } : {}),
     }
 
     // Stap 6: brief opslaan en status op 'generating' zetten vóór de Claude-call

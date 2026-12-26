@@ -341,9 +341,9 @@ serveWithSentry("generate-ad-proposal", async (req) => {
     if (!post) {
       return jsonResponse({ error: "Post niet gevonden voor dit kanaal." }, 404)
     }
-    if (!["goedgekeurd", "geplaatst"].includes(post.status)) {
+    if (!["gepland", "geplaatst"].includes(post.status)) {
       return jsonResponse(
-        { error: "Alleen een goedgekeurde of al geplaatste post kan als basis voor een advertentie dienen." },
+        { error: "Alleen een ingeplande of al geplaatste post kan als basis voor een advertentie dienen." },
         400,
       )
     }

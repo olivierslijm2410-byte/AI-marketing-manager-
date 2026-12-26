@@ -59,14 +59,15 @@ export function rejectCaptionPatch(reason) {
   return { caption_goedgekeurd: false, caption_afgewezen: true, rejection_reason: reason }
 }
 
-export function rejectImagePatch() {
-  return { afbeelding_goedgekeurd: false, afbeelding_afgewezen: true }
+export function rejectImagePatch(reason) {
+  return { afbeelding_goedgekeurd: false, afbeelding_afgewezen: true, afbeelding_afwijs_reden: reason }
 }
 
 // Na een bewuste nieuwe generatie is het onderdeel weer open voor goedkeuring.
 export function regenerateResetPatch(veld) {
   if (veld === 'caption') return { caption_goedgekeurd: false, caption_afgewezen: false }
-  return { afbeelding_goedgekeurd: false, afbeelding_afgewezen: false }
+  // De afwijsreden is verbruikt zodra er opnieuw gegenereerd is.
+  return { afbeelding_goedgekeurd: false, afbeelding_afgewezen: false, afbeelding_afwijs_reden: null }
 }
 
 // Goedkeuren van een onderdeel haalt eventuele afwijzing weg.
